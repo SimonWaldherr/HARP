@@ -2,6 +2,7 @@
 package main
 
 import (
+	"container/heap"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -239,12 +240,15 @@ type Cache interface {
 
 type MemoryCache struct {
 	mu       sync.RWMutex
-	items    map[string]cacheItem
+	items    map[string]*cacheItem
+	expiry   cacheExpiryHeap
 	maxItems int
 	ttl      time.Duration
 }
 
 type cacheItem struct {
+	key       string
+	index     int
 	resp      *pb.HTTPResponse
 	expiresAt time.Time
 }
@@ -258,7 +262,7 @@ func NewMemoryCache() *MemoryCache {
 		maxItems = config.ConnectionPoolSize * 10
 	}
 	return &MemoryCache{
-		items:    make(map[string]cacheItem),
+		items:    make(map[string]*cacheItem),
 		maxItems: maxItems,
 		ttl:      configuredCacheTTL(),
 	}
@@ -272,65 +276,70 @@ func (mc *MemoryCache) Get(key string) (*pb.HTTPResponse, bool) {
 		return nil, false
 	}
 	expired := time.Now().After(item.expiresAt)
+	resp := item.resp
 	mc.mu.RUnlock()
 	if expired {
 		mc.mu.Lock()
 		if current, ok := mc.items[key]; ok && time.Now().After(current.expiresAt) {
-			delete(mc.items, key)
+			mc.remove(current)
 		}
 		mc.mu.Unlock()
 		return nil, false
 	}
-	return item.resp, true
+	return resp, true
 }
 
 func (mc *MemoryCache) Set(key string, resp *pb.HTTPResponse) {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
 
-	// LRU eviction: remove the item closest to expiry
-	if len(mc.items) >= mc.maxItems {
-		var oldestKey string
-		var oldestTime time.Time
-		first := true
-		for k, v := range mc.items {
-			// Also evict already-expired entries first
-			if time.Now().After(v.expiresAt) {
-				delete(mc.items, k)
-				first = false
-				break
-			}
-			if first || v.expiresAt.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = v.expiresAt
-				first = false
-			}
-		}
-		if !first && oldestKey != "" && len(mc.items) >= mc.maxItems {
-			delete(mc.items, oldestKey)
-		}
-	}
-
 	ttl := mc.ttl
 	if ttl <= 0 {
 		ttl = configuredCacheTTL()
 	}
-	mc.items[key] = cacheItem{
-		resp:      resp,
-		expiresAt: time.Now().Add(ttl),
+	expiresAt := time.Now().Add(ttl)
+	if item, ok := mc.items[key]; ok {
+		// Refresh in place: replacing a key must not evict another response.
+		item.resp = resp
+		item.expiresAt = expiresAt
+		heap.Fix(&mc.expiry, item.index)
+		return
 	}
+
+	var item *cacheItem
+	if len(mc.items) >= mc.maxItems && len(mc.expiry) > 0 {
+		// The earliest expiry is at the root, including any expired entries.
+		// Reuse its storage so a full cache does not allocate per eviction.
+		item = mc.expiry[0]
+		delete(mc.items, item.key)
+		item.key, item.resp, item.expiresAt = key, resp, expiresAt
+		heap.Fix(&mc.expiry, 0)
+	} else {
+		item = &cacheItem{key: key, resp: resp, expiresAt: expiresAt}
+		heap.Push(&mc.expiry, item)
+	}
+	mc.items[key] = item
+}
+
+// remove requires mc.mu to be held for writing.
+func (mc *MemoryCache) remove(item *cacheItem) {
+	heap.Remove(&mc.expiry, item.index)
+	delete(mc.items, item.key)
 }
 
 func (mc *MemoryCache) Delete(key string) {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
-	delete(mc.items, key)
+	if item, ok := mc.items[key]; ok {
+		mc.remove(item)
+	}
 }
 
 func (mc *MemoryCache) Clear() {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
-	mc.items = make(map[string]cacheItem)
+	mc.items = make(map[string]*cacheItem)
+	mc.expiry = nil
 }
 
 func (mc *MemoryCache) Size() int {

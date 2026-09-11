@@ -435,7 +435,7 @@ func TestMemoryCacheEviction(t *testing.T) {
 	})
 
 	mc := &MemoryCache{
-		items:    make(map[string]cacheItem),
+		items:    make(map[string]*cacheItem),
 		maxItems: 3,
 	}
 
@@ -497,7 +497,7 @@ func TestMemoryCacheEvictsExpiredFirst(t *testing.T) {
 	t.Cleanup(func() { config.CacheTTL = origTTL })
 
 	mc := &MemoryCache{
-		items:    make(map[string]cacheItem),
+		items:    make(map[string]*cacheItem),
 		maxItems: 2,
 	}
 
