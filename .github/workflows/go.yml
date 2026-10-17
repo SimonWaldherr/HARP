@@ -32,8 +32,8 @@ jobs:
       - name: Vet
         run: make vet-all
 
-      - name: Test
-        run: make test-all
+      - name: Test with race detector
+        run: make test-race-all
 
       - name: Build
         run: make build

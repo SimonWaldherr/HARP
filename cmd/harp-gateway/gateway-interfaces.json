@@ -1,0 +1,16 @@
+{
+  "name": "multi-interface-gateway",
+  "proxyURL": "proxy.example.com:50054",
+  "key": "replace-with-registration-key",
+  "domain": ".*",
+  "reconnectInterval": "5s",
+  "services": [
+    { "name": "HTTP API", "route": "/api/", "upstream": "http://127.0.0.1:8080", "stripPrefix": true },
+    { "name": "HTTP2 API", "route": "/h2/", "upstream": "h2c://127.0.0.1:8081", "stripPrefix": true },
+    { "name": "WebSocket", "route": "/ws/", "upstream": "ws://127.0.0.1:9000", "stripPrefix": true },
+    { "name": "Unix API", "route": "/unix/", "upstream": "http://localhost", "unixSocket": "/run/my-service.sock", "stripPrefix": true },
+    { "name": "CSV export", "route": "/csv/", "upstream": "http://127.0.0.1:8082", "stripPrefix": true, "streamingType": "csv" },
+    { "name": "CBOR feed", "route": "/cbor/", "upstream": "http://127.0.0.1:8083", "stripPrefix": true, "streamingType": "cbor-seq" },
+    { "name": "Binary download", "route": "/files/", "upstream": "http://127.0.0.1:8084", "stripPrefix": true, "streamingType": "binary" }
+  ]
+}

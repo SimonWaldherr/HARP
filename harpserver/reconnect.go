@@ -2,13 +2,77 @@ package harpserver
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"log"
+	"os"
 	"time"
 
+	pb "github.com/SimonWaldherr/HARP/harp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 )
+
+// serveWithFailover retains a ClientConn for each configured relay. Failed
+// handshakes and disconnected streams advance to the next relay; requests and
+// established WebSockets are never replayed or migrated by this layer.
+func serveWithFailover(ctx context.Context, primary string, alternatives []string, tlsOptions *TLSOptions, identity *IdentityOptions, interval time.Duration, reconnect bool, serve func(context.Context, *grpc.ClientConn) (time.Duration, error)) error {
+	if identity != nil {
+		if identity.EnrollmentTokenFile != "" && tlsOptions == nil {
+			return fmt.Errorf("enrollment requires verified TLS")
+		}
+		if _, err := pb.LoadIdentity(identity.PrivateKeyFile); err != nil {
+			return fmt.Errorf("load identity: %w", err)
+		}
+	}
+	targets := []string{}
+	seen := map[string]bool{}
+	for _, target := range append([]string{primary}, alternatives...) {
+		if target != "" && !seen[target] {
+			targets = append(targets, target)
+			seen[target] = true
+		}
+	}
+	if len(targets) == 0 {
+		return fmt.Errorf("at least one proxy address is required")
+	}
+	conns := []*grpc.ClientConn{}
+	defer func() {
+		for _, conn := range conns {
+			conn.Close()
+		}
+	}()
+	for _, target := range targets {
+		conn, err := newHarpClientConn(target, interval, tlsOptions)
+		if err != nil {
+			return err
+		}
+		conns = append(conns, conn)
+	}
+	retry := newReconnectBackoff(interval, primary)
+	for attempt := 0; ; attempt++ {
+		index := attempt % len(conns)
+		connectedFor, err := serve(ctx, conns[index])
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !reconnect {
+			return err
+		}
+		if connectedFor >= stableConnectionDuration {
+			retry.Reset()
+		}
+		delay := retry.Next()
+		log.Printf("HARP relay %s disconnected: %v; retrying in %s", targets[index], err, delay)
+		if err := waitForReconnect(ctx, delay); err != nil {
+			return err
+		}
+	}
+}
 
 const (
 	defaultReconnectInterval = 5 * time.Second
@@ -74,14 +138,45 @@ func waitForReconnect(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func newHarpClientConn(target string, reconnectInterval time.Duration) (*grpc.ClientConn, error) {
+// TLSOptions enables verified TLS, optionally using a private CA and client certificate.
+type TLSOptions struct {
+	ServerName string `json:"serverName"`
+	CAFile     string `json:"caFile"`
+	CertFile   string `json:"certFile"`
+	KeyFile    string `json:"keyFile"`
+}
+
+func newHarpClientConn(target string, reconnectInterval time.Duration, options ...*TLSOptions) (*grpc.ClientConn, error) {
+	var transport credentials.TransportCredentials = insecure.NewCredentials()
+	if len(options) > 0 && options[0] != nil {
+		o := options[0]
+		cfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: o.ServerName}
+		if o.CAFile != "" {
+			data, err := os.ReadFile(o.CAFile)
+			if err != nil {
+				return nil, err
+			}
+			cfg.RootCAs = x509.NewCertPool()
+			if !cfg.RootCAs.AppendCertsFromPEM(data) {
+				return nil, fmt.Errorf("no CA certificates in %s", o.CAFile)
+			}
+		}
+		if o.CertFile != "" || o.KeyFile != "" {
+			cert, err := tls.LoadX509KeyPair(o.CertFile, o.KeyFile)
+			if err != nil {
+				return nil, err
+			}
+			cfg.Certificates = []tls.Certificate{cert}
+		}
+		transport = credentials.NewTLS(cfg)
+	}
 	baseDelay := reconnectInterval
 	if baseDelay <= 0 || baseDelay > defaultReconnectInterval {
 		baseDelay = defaultReconnectInterval
 	}
 	return grpc.NewClient(
 		target,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(transport),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                10 * time.Second,
 			Timeout:             5 * time.Second,

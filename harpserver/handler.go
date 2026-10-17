@@ -30,12 +30,16 @@ type RouteConfig struct {
 // For multi-route setups populate Routes instead of the single Route/Handler pair.
 // Set ReconnectInterval > 0 to enable automatic reconnection on stream failure.
 type BackendServer struct {
-	Name     string
-	Domain   string
-	Route    string
-	Key      string
-	Handler  http.Handler
-	ProxyURL string
+	Registration *RegistrationOptions
+	ProxyURLs    []string
+	Identity     *IdentityOptions
+	TLS          *TLSOptions
+	Name         string
+	Domain       string
+	Route        string
+	Key          string
+	Handler      http.Handler
+	ProxyURL     string
 	// Streaming enables flush-aware response streaming for the single
 	// Route/Handler configuration.
 	Streaming bool
@@ -60,35 +64,11 @@ func (s *BackendServer) ListenAndServeHarp() error {
 // ListenAndServeHarpContext is the context-cancellable variant of
 // ListenAndServeHarp. One gRPC ClientConn is retained across stream reconnects.
 func (s *BackendServer) ListenAndServeHarpContext(ctx context.Context) error {
-	conn, err := newHarpClientConn(s.ProxyURL, s.ReconnectInterval)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if s.ReconnectInterval <= 0 {
-		_, err = s.serveConnection(ctx, conn)
-		return err
-	}
-
-	retry := newReconnectBackoff(s.ReconnectInterval, s.Name+"\x00"+s.ProxyURL)
-	for {
-		connectedFor, serveErr := s.serveConnection(ctx, conn)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if connectedFor >= stableConnectionDuration {
-			retry.Reset()
-		}
-		delay := retry.Next()
-		log.Printf("Backend %s disconnected: %v. Reconnecting in %s...", s.Name, serveErr, delay)
-		if err := waitForReconnect(ctx, delay); err != nil {
-			return err
-		}
-	}
+	return serveWithFailover(ctx, s.ProxyURL, s.ProxyURLs, s.TLS, s.Identity, s.ReconnectInterval, s.ReconnectInterval > 0, s.serveConnection)
 }
 
 func (s *BackendServer) connect() error {
-	conn, err := newHarpClientConn(s.ProxyURL, s.ReconnectInterval)
+	conn, err := newHarpClientConn(s.ProxyURL, s.ReconnectInterval, s.TLS)
 	if err != nil {
 		return err
 	}
@@ -98,6 +78,14 @@ func (s *BackendServer) connect() error {
 }
 
 func (s *BackendServer) serveConnection(ctx context.Context, conn *grpc.ClientConn) (time.Duration, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopHandshake := func() {}
+	if s.Identity != nil || s.Registration != nil || len(s.ProxyURLs) > 0 {
+		timer := time.AfterFunc(30*time.Second, cancel)
+		stopHandshake = func() { timer.Stop() }
+	}
+	defer stopHandshake()
 	client := pb.NewHarpServiceClient(conn)
 	stream, err := client.Proxy(ctx, grpc.WaitForReady(true))
 	if err != nil {
@@ -138,15 +126,17 @@ func (s *BackendServer) serveConnection(ctx context.Context, conn *grpc.ClientCo
 		Key:    s.Key,
 		Routes: protoRoutes,
 	}
-	if err := stream.Send(&pb.ClientMessage{
-		Payload: &pb.ClientMessage_Registration{Registration: reg},
-	}); err != nil {
+	result, err := registerServices(stream, reg, s.Identity, s.Registration)
+	if err != nil {
 		return 0, err
 	}
+	stopHandshake()
 	registeredAt := time.Now()
-	log.Printf("Backend %s registered with %d route(s)", s.Name, len(protoRoutes))
+	log.Printf("Backend %s registered with %d route(s)", s.Name, len(reg.Routes))
 
 	var sendMu sync.Mutex
+	lease := startLeaseSession(ctx, cancel, stream, &sendMu, result, s.Registration)
+	defer lease.close()
 	wsTunnels := make(map[string]*webSocketTunnel)
 	var wsMu sync.RWMutex
 
@@ -155,6 +145,12 @@ func (s *BackendServer) serveConnection(ctx context.Context, conn *grpc.ClientCo
 		msg, err := stream.Recv()
 		if err != nil {
 			return time.Since(registeredAt), err
+		}
+		if renewal := msg.GetLeaseResult(); renewal != nil {
+			if err := lease.acknowledge(renewal); err != nil {
+				return time.Since(registeredAt), err
+			}
+			continue
 		}
 		if wsData := msg.GetWebsocketData(); wsData != nil {
 			wsMu.RLock()
@@ -191,6 +187,7 @@ func (s *BackendServer) handleRequest(
 		log.Printf("Error converting request: %v", err)
 		return
 	}
+	req = req.WithContext(stream.Context())
 
 	// Dispatch to the best-matching handler (longest prefix wins).
 	route := RouteConfig{
@@ -271,20 +268,20 @@ func (s *BackendServer) handleStreamingRequest(
 	sendMu *sync.Mutex,
 ) {
 	requestStart := time.Unix(0, reqProto.Timestamp)
-	send := func(statusCode int, headers map[string]string, body string, end bool) error {
+	send := func(statusCode int, headers http.Header, body string, end bool) error {
 		if headers == nil {
-			headers = make(map[string]string)
+			headers = make(http.Header)
 		}
-		headers[pb.StreamHeader] = "1"
-		headers[pb.StreamTypeHeader] = normalizeStreamType(route.StreamType)
+		headers.Set(pb.StreamHeader, "1")
+		headers.Set(pb.StreamTypeHeader, normalizeStreamType(route.StreamType))
 		if end {
-			headers[pb.StreamEndHeader] = "1"
+			headers.Set(pb.StreamEndHeader, "1")
 		}
 		respProto := &pb.HTTPResponse{
 			Status:       int32(statusCode),
-			Headers:      headers,
-			HeaderValues: pb.HeaderValuesFromHTTP(pb.HTTPHeaderFromProto(headers, nil)),
-			Body:         body,
+			Headers:      pb.HeaderMapFromHTTP(headers),
+			HeaderValues: pb.HeaderValuesFromHTTP(headers),
+			Body:         pb.BodyStringForLegacy([]byte(body)),
 			BodyBytes:    []byte(body),
 			RequestId:    reqProto.RequestId,
 			Timestamp:    time.Now().UnixNano(),

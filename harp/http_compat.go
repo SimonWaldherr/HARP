@@ -1,14 +1,37 @@
 package harp
 
-import "net/http"
+import (
+	"net/http"
+	"unicode/utf8"
+)
 
 // HeaderValuesFromHTTP preserves all values from an http.Header for the
 // protocol's binary-safe, repeated-header representation.
 func HeaderValuesFromHTTP(h http.Header) []*HTTPHeader {
-	out := make([]*HTTPHeader, 0, len(h))
+	if len(h) == 0 {
+		return []*HTTPHeader{}
+	}
+	// Batch the message and value storage to avoid two allocations per header.
+	// Each value slice has its own capacity so appending cannot overwrite a
+	// neighbouring header. All values remain independent of the input slices.
+	valueCount := 0
+	for _, values := range h {
+		valueCount += len(values)
+	}
+	storage := make([]HTTPHeader, len(h))
+	valueStorage := make([]string, valueCount)
+	out := make([]*HTTPHeader, len(h))
+	i := 0
 	for name, values := range h {
-		copied := append([]string(nil), values...)
-		out = append(out, &HTTPHeader{Name: name, Values: copied})
+		header := &storage[i]
+		header.Name = name
+		if n := len(values); n > 0 {
+			copy(valueStorage, values)
+			header.Values = valueStorage[:n:n]
+			valueStorage = valueStorage[n:]
+		}
+		out[i] = header
+		i++
 	}
 	return out
 }
@@ -59,8 +82,11 @@ func BodyBytesFromProto(legacy string, bodyBytes []byte) []byte {
 }
 
 // BodyStringForLegacy mirrors bytes into the old string field for compatibility
-// with older HARP peers. It is lossy for arbitrary binary data, so consumers
-// should prefer BodyBytesFromProto.
+// with older HARP peers when the payload is valid UTF-8. Binary payloads must
+// use BodyBytes: protobuf rejects invalid UTF-8 in string fields.
 func BodyStringForLegacy(body []byte) string {
+	if !utf8.Valid(body) {
+		return ""
+	}
 	return string(body)
 }

@@ -10,29 +10,22 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"flag"
-	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/SimonWaldherr/HARP/harpserver"
 )
 
-const streamChunkSize = 32 * 1024
-
-var streamBufferPool = sync.Pool{
-	New: func() interface{} {
-		return make([]byte, streamChunkSize)
-	},
-}
-
 // GatewayConfig is the top-level configuration for the gateway agent.
 type GatewayConfig struct {
+	HealthCheckURL string                          `json:"healthCheckURL"`
+	Registration   *harpserver.RegistrationOptions `json:"registration"`
+	ProxyURLs      []string                        `json:"proxyURLs"`
+	Identity       *harpserver.IdentityOptions     `json:"identity"`
+	TLS            *harpserver.TLSOptions          `json:"tls"`
 	// Name identifies this gateway on the HARP proxy.
 	Name string `json:"name"`
 	// ProxyURL is the gRPC address of the HARP proxy, e.g. "proxy.example.com:50054".
@@ -73,8 +66,12 @@ type ServiceConfig struct {
 	TimeoutSeconds int `json:"timeoutSeconds"`
 	// Streaming enables chunked forwarding for long-lived responses (SSE/token streams).
 	Streaming bool `json:"streaming"`
-	// StreamingType selects streaming response defaults: chunked, sse, ndjson, or text.
+	// StreamingType selects a harp stream preset or supported MIME type.
 	StreamingType string `json:"streamingType"`
+	// UnixSocket connects to an HTTP upstream over an absolute Unix socket path.
+	UnixSocket string `json:"unixSocket"`
+	// UpstreamHost overrides the HTTP Host header for upstream virtual hosts.
+	UpstreamHost string `json:"upstreamHost"`
 }
 
 func main() {
@@ -103,113 +100,58 @@ func main() {
 
 	reconnect := 5 * time.Second
 	if cfg.ReconnectInterval != "" {
-		if d, err := time.ParseDuration(cfg.ReconnectInterval); err == nil {
-			reconnect = d
+		d, err := time.ParseDuration(cfg.ReconnectInterval)
+		if err != nil || d <= 0 {
+			log.Fatal("reconnectInterval must be a positive Go duration")
 		}
+		reconnect = d
 	}
 
-	helper := &harpserver.RemoteHelper{
+	helper := &harpserver.BackendServer{
+		Registration:      cfg.Registration,
+		ProxyURLs:         cfg.ProxyURLs,
+		Identity:          cfg.Identity,
+		TLS:               cfg.TLS,
 		Name:              cfg.Name,
 		ProxyURL:          cfg.ProxyURL,
 		Key:               cfg.Key,
 		Domain:            cfg.Domain,
 		ReconnectInterval: reconnect,
 	}
-
-	// Create an HTTP client with concurrency-friendly defaults for local upstreams.
-	httpClient := &http.Client{
-		Transport: newUpstreamTransport(cfg),
+	if cfg.HealthCheckURL != "" {
+		if helper.Registration == nil {
+			log.Fatal("healthCheckURL requires registration options")
+		}
+		ready, err := startGatewayHealth(context.Background(), cfg.HealthCheckURL)
+		if err != nil {
+			log.Fatal(err)
+		}
+		helper.Registration.State = func() harpserver.EndpointState {
+			return harpserver.EndpointState{Ready: ready.Load() && !helper.Registration.InitiallyUnready}
+		}
 	}
 
+	transport := newUpstreamTransport(cfg)
+	defer transport.CloseIdleConnections()
+	seenRoutes := make(map[string]bool)
 	for _, svc := range cfg.Services {
-		svc := svc // capture loop variable
-		timeout := 30 * time.Second
-		if svc.TimeoutSeconds > 0 {
-			timeout = time.Duration(svc.TimeoutSeconds) * time.Second
+		if seenRoutes[svc.Route] {
+			log.Fatalf("Duplicate service route %q", svc.Route)
 		}
-
-		log.Printf("Registering service %q: %s -> %s (stripPrefix=%v)", svc.Name, svc.Route, svc.Upstream, svc.StripPrefix)
-
-		if svc.Streaming || svc.StreamingType != "" {
-			helper.RegisterStreamType(svc.Route, svc.Name, svc.StreamingType, func(
-				r *http.Request,
-				send func(statusCode int, headers map[string]string, body string, end bool) error,
-			) error {
-				upReq, err := buildUpstreamRequest(r, svc)
-				if err != nil {
-					return err
-				}
-				cancel := func() {}
-				if svc.TimeoutSeconds > 0 {
-					upReq, cancel = withRequestTimeout(upReq, timeout)
-					defer cancel()
-				}
-				resp, err := httpClient.Do(upReq)
-				if err != nil {
-					return fmt.Errorf("upstream error: %w", err)
-				}
-				defer resp.Body.Close()
-
-				respHeaders := extractResponseHeaders(resp.Header)
-				delete(respHeaders, "Content-Length")
-
-				buf := streamBufferPool.Get().([]byte)
-				defer streamBufferPool.Put(buf)
-				firstChunkSent := false
-				for {
-					n, readErr := resp.Body.Read(buf)
-					if n > 0 {
-						chunkHeaders := map[string]string(nil)
-						if !firstChunkSent {
-							chunkHeaders = respHeaders
-						}
-						if err := send(resp.StatusCode, chunkHeaders, string(buf[:n]), false); err != nil {
-							return err
-						}
-						firstChunkSent = true
-					}
-					if readErr == io.EOF {
-						endHeaders := map[string]string(nil)
-						if !firstChunkSent {
-							endHeaders = respHeaders
-						}
-						return send(resp.StatusCode, endHeaders, "", true)
-					}
-					if readErr != nil {
-						return fmt.Errorf("stream read error: %w", readErr)
-					}
-				}
-			})
-			continue
+		seenRoutes[svc.Route] = true
+		handler, err := newServiceHandler(svc, transport)
+		if err != nil {
+			log.Fatalf("Invalid service %q: %v", svc.Name, err)
 		}
-
-		helper.Register(svc.Route, svc.Name, func(r *http.Request) (int, map[string]string, string) {
-			upReq, err := buildUpstreamRequest(r, svc)
-			if err != nil {
-				log.Printf("[%s] Error building upstream request: %v", svc.Name, err)
-				return http.StatusBadGateway, nil, fmt.Sprintf("gateway error: %v", err)
-			}
-			upReq, cancel := withRequestTimeout(upReq, timeout)
-			defer cancel()
-			resp, err := httpClient.Do(upReq)
-			if err != nil {
-				log.Printf("[%s] Upstream error: %v", svc.Name, err)
-				return http.StatusBadGateway, nil, fmt.Sprintf("upstream error: %v", err)
-			}
-			defer resp.Body.Close()
-
-			respBody, err := io.ReadAll(resp.Body)
-			if err != nil {
-				log.Printf("[%s] Error reading upstream response: %v", svc.Name, err)
-				return http.StatusBadGateway, nil, "error reading upstream response"
-			}
-
-			return resp.StatusCode, extractResponseHeaders(resp.Header), string(respBody)
+		helper.Routes = append(helper.Routes, harpserver.RouteConfig{
+			Name: svc.Name, Path: svc.Route, Handler: handler,
+			Streaming: svc.Streaming || svc.StreamingType != "", StreamType: svc.StreamingType,
 		})
+		log.Printf("Registering service %q on %s", svc.Name, svc.Route)
 	}
 
 	log.Printf("harp-gateway %q connecting to %s with %d service(s)...", cfg.Name, cfg.ProxyURL, len(cfg.Services))
-	log.Fatal(helper.ListenAndServe())
+	log.Fatal(helper.ListenAndServeHarp())
 }
 
 func newUpstreamTransport(cfg GatewayConfig) *http.Transport {
@@ -227,6 +169,7 @@ func newUpstreamTransport(cfg GatewayConfig) *http.Transport {
 	}
 	return &http.Transport{
 		DialContext:           dialer.DialContext,
+		DisableCompression:    true,
 		ForceAttemptHTTP2:     true,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		TLSHandshakeTimeout:   10 * time.Second,
@@ -236,51 +179,4 @@ func newUpstreamTransport(cfg GatewayConfig) *http.Transport {
 		MaxConnsPerHost:       cfg.UpstreamMaxConnsPerHost,
 		IdleConnTimeout:       90 * time.Second,
 	}
-}
-
-func buildUpstreamRequest(r *http.Request, svc ServiceConfig) (*http.Request, error) {
-	path := r.URL.Path
-	if svc.StripPrefix {
-		path = strings.TrimPrefix(path, strings.TrimSuffix(svc.Route, "/"))
-		if path == "" {
-			path = "/"
-		}
-	}
-	upstreamURL := strings.TrimSuffix(svc.Upstream, "/") + path
-	if r.URL.RawQuery != "" {
-		upstreamURL += "?" + r.URL.RawQuery
-	}
-
-	var body io.Reader
-	if r.Body != nil {
-		body = r.Body
-	}
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamURL, body)
-	if err != nil {
-		return nil, err
-	}
-	for k, vals := range r.Header {
-		for _, v := range vals {
-			upReq.Header.Add(k, v)
-		}
-	}
-	for k, v := range svc.AddHeaders {
-		upReq.Header.Set(k, v)
-	}
-	return upReq, nil
-}
-
-func extractResponseHeaders(h http.Header) map[string]string {
-	respHeaders := make(map[string]string)
-	for k, v := range h {
-		if len(v) > 0 {
-			respHeaders[k] = v[0]
-		}
-	}
-	return respHeaders
-}
-
-func withRequestTimeout(req *http.Request, timeout time.Duration) (*http.Request, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(req.Context(), timeout)
-	return req.WithContext(ctx), cancel
 }

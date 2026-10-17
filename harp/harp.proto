@@ -50,6 +50,53 @@ message Registration {
   string domain = 2;
   string key = 3;
   repeated Route routes = 4;
+  // Optional Ed25519 identity. Empty preserves legacy shared-key registration.
+  string nodeId = 5;
+  bytes publicKey = 6;
+  bytes signature = 7;
+  string enrollmentToken = 8;
+  // Zero preserves the original registration exchange.
+  uint32 protocolVersion = 9;
+  repeated string capabilities = 10;
+  uint32 leaseSeconds = 11;
+  uint32 weight = 12;
+  uint32 maxInflight = 13;
+  bool initiallyUnready = 14;
+}
+
+message AuthHello { string nodeId = 1; }
+message AuthChallenge { bytes nonce = 1; }
+// Probe support before registering anything on an older proxy.
+message ServiceHello { uint32 protocolVersion = 1; repeated string capabilities = 2; }
+message RegistrationResult {
+  repeated Route routes = 1;
+  uint32 protocolVersion = 2;
+  repeated string capabilities = 3;
+  string leaseId = 4;
+  uint32 leaseSeconds = 5;
+  int64 expiresAtUnixMillis = 6;
+  repeated Service services = 7;
+}
+
+// Versioned HTTP service, independent of a particular connection/replica.
+message Service {
+  string id = 1;
+  uint32 version = 2;
+  Route route = 3;
+  string mode = 4;
+}
+
+message LeaseRenewal {
+  string leaseId = 1;
+  uint64 sequence = 2;
+  bool ready = 3;
+  bool draining = 4;
+}
+
+message LeaseResult {
+  string leaseId = 1;
+  uint64 sequence = 2;
+  int64 expiresAtUnixMillis = 3;
 }
 
 // A route specification.
@@ -66,6 +113,9 @@ message ClientMessage {
     Registration registration = 1;
     HTTPResponse httpResponse = 2;
     WebSocketData websocketData = 3;
+    AuthHello authHello = 4;
+    LeaseRenewal leaseRenewal = 5;
+    ServiceHello serviceHello = 6;
   }
 }
 
@@ -74,10 +124,51 @@ message ServerMessage {
   oneof payload {
     HTTPRequest httpRequest = 1;
     WebSocketData websocketData = 2;
+    AuthChallenge authChallenge = 3;
+    RegistrationResult registrationResult = 4;
+    LeaseResult leaseResult = 5;
+    ServiceHello serviceHello = 6;
   }
 }
 
 // Bidirectional streaming RPC.
 service HarpService {
   rpc Proxy(stream ClientMessage) returns (stream ServerMessage);
+  // Private TCP rendezvous. Both endpoints initiate outbound connections.
+  rpc Tunnel(stream TunnelFrame) returns (stream TunnelFrame);
+}
+
+enum TunnelRole {
+  TUNNEL_ROLE_UNSPECIFIED = 0;
+  TUNNEL_ROLE_PUBLISH = 1;
+  TUNNEL_ROLE_CONNECT = 2;
+  TUNNEL_ROLE_ATTACH = 3;
+}
+
+message TunnelHello {
+  uint32 version = 1;
+  TunnelRole role = 2;
+  string service = 3;
+  string nodeId = 4;
+  bytes publicKey = 5;
+  bytes signature = 6;
+  string key = 7;
+  string ticket = 8;
+  uint32 weight = 9;
+  uint32 maxConnections = 10;
+}
+
+message TunnelOpen { string ticket = 1; string error = 2; }
+message TunnelReady { uint32 version = 1; }
+message TunnelEnd {}
+
+message TunnelFrame {
+  oneof payload {
+    TunnelHello hello = 1;
+    AuthChallenge challenge = 2;
+    TunnelReady ready = 3;
+    TunnelOpen open = 4;
+    bytes data = 5;
+    TunnelEnd end = 6;
+  }
 }

@@ -1,4 +1,4 @@
-.PHONY: all build build-proxy build-gateway build-tools build-demos docker-build docker-compose-config fmt fmt-all vet vet-all lint test test-all test-verbose test-cover \
+.PHONY: all build build-proxy build-gateway build-tools build-demos docker-build docker-compose-config fmt fmt-all vet vet-all lint test test-all test-verbose test-cover test-race test-race-all \
 run run-proxy run-gateway run-demo-simple run-demo-complex run-demo-enhanced \
        run-demo-multi run-demo-remote-helper run-demo-static run-demo-sse \
        run-demo-websocket run-demo-headers run-demo-webhook-catcher demo demo-admin clean proto help
@@ -6,6 +6,7 @@ run run-proxy run-gateway run-demo-simple run-demo-complex run-demo-enhanced \
 # ── Variables ────────────────────────────────────────────────────────────────
 BINARY       := bin/harp-proxy
 GATEWAY      := bin/harp-gateway
+TUNNEL       := bin/harp-tunnel
 HARPCTL      := bin/harpctl
 GO           := go
 GOFLAGS      ?=
@@ -34,9 +35,10 @@ build-gateway: ## Build the harp-gateway agent
 
 build-tools: ## Build ready-to-use CLI tools
 	$(GO) build $(GOFLAGS) -o $(HARPCTL) ./cmd/harpctl
+	$(GO) build $(GOFLAGS) -o $(TUNNEL) ./cmd/harp-tunnel
 
 build-demos: ## Build all demo backends
-	@for demo in $(DEMOS); do \
+	@set -e; for demo in $(DEMOS); do \
 		echo "Building demos/$$demo ..."; \
 		$(GO) build $(GOFLAGS) -o bin/demo-$$demo ./demos/$$demo; \
 	done
@@ -95,6 +97,12 @@ test-cover: ## Run tests with coverage report
 
 test-race: ## Run tests with race detector
 	$(GO) test -race ./...
+
+test-race-all: ## Run tests with race detector in every workspace module
+	@set -e; for dir in $(MODULE_DIRS); do \
+		echo "Race testing $$dir ..."; \
+		(cd $$dir && $(GO) test -race ./...); \
+	done
 
 # ── Run ──────────────────────────────────────────────────────────────────────
 run: run-proxy ## Alias for run-proxy
@@ -191,7 +199,7 @@ proto: ## Regenerate protobuf/gRPC code from harp.proto
 
 # ── Maintenance ──────────────────────────────────────────────────────────────
 clean: ## Remove build artifacts
-	rm -f $(BINARY) $(GATEWAY) $(HARPCTL) coverage.out
+	rm -f $(BINARY) $(GATEWAY) $(HARPCTL) $(TUNNEL) coverage.out
 	rm -f bin/demo-*
 
 deps: ## Download and tidy dependencies

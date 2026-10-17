@@ -39,8 +39,7 @@ type HelperRoute struct {
 	// StreamHandler is called for streaming routes and may emit multiple chunks.
 	StreamHandler HelperStreamHandlerFunc
 	// StreamType selects response defaults for streaming routes.
-	// Supported values are harp.StreamTypeChunked, harp.StreamTypeSSE,
-	// harp.StreamTypeNDJSON, and harp.StreamTypeText.
+	// See harp.ParseStreamType for presets and supported MIME type aliases.
 	StreamType string
 }
 
@@ -53,6 +52,12 @@ type HelperRoute struct {
 // Auto-reconnect is built in: if the gRPC stream drops the helper will wait
 // a jittered exponential delay and then re-register all routes transparently.
 type RemoteHelper struct {
+	Registration *RegistrationOptions
+	// ProxyURLs supplies optional fallback relays after ProxyURL.
+	ProxyURLs []string
+	// Identity and TLS are opt-in; nil preserves legacy connections.
+	Identity *IdentityOptions
+	TLS      *TLSOptions
 	// Name identifies this helper on the HARP proxy.
 	Name string
 	// ProxyURL is the address of the HARP proxy gRPC server, e.g. "example.com:50054".
@@ -106,32 +111,13 @@ func (h *RemoteHelper) ListenAndServeContext(ctx context.Context) error {
 	if interval <= 0 {
 		interval = defaultReconnectInterval
 	}
-	conn, err := newHarpClientConn(h.ProxyURL, interval)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	retry := newReconnectBackoff(interval, h.Name+"\x00"+h.ProxyURL)
-	for {
-		connectedFor, serveErr := h.serveConnection(ctx, conn)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if connectedFor >= stableConnectionDuration {
-			retry.Reset()
-		}
-		delay := retry.Next()
-		log.Printf("RemoteHelper %s disconnected: %v. Reconnecting in %s...", h.Name, serveErr, delay)
-		if err := waitForReconnect(ctx, delay); err != nil {
-			return err
-		}
-	}
+	return serveWithFailover(ctx, h.ProxyURL, h.ProxyURLs, h.TLS, h.Identity, interval, true, h.serveConnection)
 }
 
 // connectOnce performs a single connection attempt, registers all routes and
 // serves requests until the stream is closed or an error occurs.
 func (h *RemoteHelper) connectOnce() error {
-	conn, err := newHarpClientConn(h.ProxyURL, h.ReconnectInterval)
+	conn, err := newHarpClientConn(h.ProxyURL, h.ReconnectInterval, h.TLS)
 	if err != nil {
 		return err
 	}
@@ -141,6 +127,15 @@ func (h *RemoteHelper) connectOnce() error {
 }
 
 func (h *RemoteHelper) serveConnection(ctx context.Context, conn *grpc.ClientConn) (time.Duration, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Bound handshake time even against older or unavailable proxies.
+	stopHandshake := func() {}
+	if h.Identity != nil || h.Registration != nil || len(h.ProxyURLs) > 0 {
+		timer := time.AfterFunc(30*time.Second, cancel)
+		stopHandshake = func() { timer.Stop() }
+	}
+	defer stopHandshake()
 	stream, err := pb.NewHarpServiceClient(conn).Proxy(ctx, grpc.WaitForReady(true))
 	if err != nil {
 		return 0, err
@@ -162,13 +157,13 @@ func (h *RemoteHelper) serveConnection(ctx context.Context, conn *grpc.ClientCon
 		Key:    h.Key,
 		Routes: protoRoutes,
 	}
-	if err := stream.Send(&pb.ClientMessage{
-		Payload: &pb.ClientMessage_Registration{Registration: reg},
-	}); err != nil {
+	result, err := registerServices(stream, reg, h.Identity, h.Registration)
+	if err != nil {
 		return 0, err
 	}
+	stopHandshake()
 	registeredAt := time.Now()
-	log.Printf("RemoteHelper %s registered with %d route(s)", h.Name, len(protoRoutes))
+	log.Printf("RemoteHelper %s registered with %d route(s)", h.Name, len(reg.Routes))
 
 	// Build a fast path→handler lookup map.
 	routeMap := make(map[string]HelperRoute, len(h.Routes))
@@ -176,11 +171,19 @@ func (h *RemoteHelper) serveConnection(ctx context.Context, conn *grpc.ClientCon
 		routeMap[r.Path] = r
 	}
 	var sendMu sync.Mutex
+	lease := startLeaseSession(ctx, cancel, stream, &sendMu, result, h.Registration)
+	defer lease.close()
 
 	for {
 		msg, err := stream.Recv()
 		if err != nil {
 			return time.Since(registeredAt), err
+		}
+		if renewal := msg.GetLeaseResult(); renewal != nil {
+			if err := lease.acknowledge(renewal); err != nil {
+				return time.Since(registeredAt), err
+			}
+			continue
 		}
 		reqProto := msg.GetHttpRequest()
 		if reqProto == nil {
@@ -204,6 +207,7 @@ func (h *RemoteHelper) handleRequest(
 		log.Printf("RemoteHelper %s: error converting request: %v", h.Name, err)
 		return
 	}
+	req = req.WithContext(stream.Context())
 	requestStart := time.Unix(0, reqProto.Timestamp)
 
 	// Find the longest matching path prefix.
@@ -271,7 +275,7 @@ func (h *RemoteHelper) sendResponse(
 		Status:       int32(statusCode),
 		Headers:      headers,
 		HeaderValues: pb.HeaderValuesFromHTTP(pb.HTTPHeaderFromProto(headers, nil)),
-		Body:         body,
+		Body:         pb.BodyStringForLegacy([]byte(body)),
 		BodyBytes:    []byte(body),
 		RequestId:    reqProto.RequestId,
 		Timestamp:    time.Now().UnixNano(),

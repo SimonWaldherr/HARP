@@ -2,23 +2,13 @@ package harpserver
 
 import (
 	"net/http"
-	"strings"
 	"sync"
 
 	pb "github.com/SimonWaldherr/HARP/harp"
 )
 
 func normalizeStreamType(streamType string) string {
-	switch strings.ToLower(strings.TrimSpace(streamType)) {
-	case pb.StreamTypeSSE:
-		return pb.StreamTypeSSE
-	case pb.StreamTypeNDJSON:
-		return pb.StreamTypeNDJSON
-	case pb.StreamTypeText:
-		return pb.StreamTypeText
-	default:
-		return pb.StreamTypeChunked
-	}
+	return pb.NormalizeStreamType(streamType)
 }
 
 type streamingResponseWriter struct {
@@ -26,12 +16,12 @@ type streamingResponseWriter struct {
 	code        int
 	wroteHeader bool
 	sentHeaders bool
-	send        func(statusCode int, headers map[string]string, body string, end bool) error
+	send        func(statusCode int, headers http.Header, body string, end bool) error
 	sendErr     error
 	mu          sync.Mutex
 }
 
-func newStreamingResponseWriter(send func(statusCode int, headers map[string]string, body string, end bool) error) *streamingResponseWriter {
+func newStreamingResponseWriter(send func(statusCode int, headers http.Header, body string, end bool) error) *streamingResponseWriter {
 	return &streamingResponseWriter{
 		headers: make(http.Header),
 		code:    http.StatusOK,
@@ -62,9 +52,9 @@ func (w *streamingResponseWriter) Write(b []byte) (int, error) {
 	if w.sendErr != nil {
 		return 0, w.sendErr
 	}
-	headers := map[string]string(nil)
+	headers := http.Header(nil)
 	if !w.sentHeaders {
-		headers = headerToMap(w.headers)
+		headers = w.headers.Clone()
 		w.sentHeaders = true
 	}
 	if !w.wroteHeader {
@@ -83,7 +73,7 @@ func (w *streamingResponseWriter) Flush() {
 	if w.sendErr != nil || w.sentHeaders {
 		return
 	}
-	headers := headerToMap(w.headers)
+	headers := w.headers.Clone()
 	w.wroteHeader = true
 	w.sentHeaders = true
 	w.sendErr = w.send(w.code, headers, "", false)
@@ -95,9 +85,9 @@ func (w *streamingResponseWriter) Close() error {
 	if w.sendErr != nil {
 		return w.sendErr
 	}
-	headers := map[string]string(nil)
+	headers := http.Header(nil)
 	if !w.sentHeaders {
-		headers = headerToMap(w.headers)
+		headers = w.headers.Clone()
 		w.sentHeaders = true
 	}
 	w.wroteHeader = true

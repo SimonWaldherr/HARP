@@ -6,6 +6,11 @@
 
 HARP is a dynamic reverse proxy designed to expose backend applications (even those hidden behind NAT or firewalls) to the Internet without directly exposing them. Backends connect via gRPC, register their HTTP endpoints, and receive forwarded HTTP requests. The proxy supports per‑route authentication, caching, rate limiting, CORS, graceful shutdown, and includes helpers to easily wrap existing web‑applications.
 
+For **private-to-private TCP access**, the optional [`harp-tunnel` agent](docs/PRIVATE_TUNNELS.md)
+connects two systems behind NAT through a public HARP relay, without creating a
+public HTTP route. It supports SSH, HTTPS, and other TCP services, separate
+publish/connect permissions, optional Ed25519 identities, and load balancing.
+
 ---
 
 ## Why HARP?
@@ -51,6 +56,8 @@ HARP allows your internal servers (or devices like Raspberry Pis) to securely ex
 ## Features
 
 - **Per-route authentication** with regex matching and secret keys
+- **Optional Ed25519 node identities** with challenge-response, tags, publication grants, one-time enrollment and live revocation — see [Identity and relay failover](docs/IDENTITY.md)
+- **Verified gRPC TLS/mTLS and optional fallback relays**, preserving shared-key clients and configurations
 - **In-memory and disk-based caching** with configurable TTL; the bounded memory cache evicts the earliest-expiring entry using an indexed expiry heap
 - **HEAD-aware caching** — HEAD reuses cached GET metadata without transferring the response body
 - **Rate limiting** per client IP with automatic memory cleanup
@@ -58,11 +65,15 @@ HARP allows your internal servers (or devices like Raspberry Pis) to securely ex
 - **CORS support** with lightweight local OPTIONS preflight handling
 - **X-Request-ID tracing** — every proxied response includes a unique request ID header
 - **Round-robin load balancing** across multiple backends registered for the same route
+- **Optional versioned service leases** with readiness, drain mode, replica limits and weighted load balancing — see [Services](docs/SERVICES.md)
 - **Per-route metrics** — track request counts per route via `/metrics`
 - **Graceful shutdown** — drains connections on SIGINT/SIGTERM
 - **Health check endpoint** at `/health` with uptime and backend count
 - **Prometheus-style metrics** and pprof profiling endpoints
 - **HTTP, HTTPS, and HTTP/3** support
+- **Gateway upstreams:** HTTP(S), WebSockets (`ws`/`wss`), cleartext HTTP/2 (`h2c`), and HTTP over Unix sockets
+- **Binary-safe payloads and repeated response headers**, including multipart uploads, cookies, compressed content, CBOR, MessagePack, and Protobuf
+- **13 streaming presets**, including JSON sequences, CSV/TSV, XML, and binary formats — see [Interfaces and formats](docs/INTERFACES_AND_FORMATS.md)
 - **Config validation** on startup (TLS, regex, duration parsing)
 - **Auto-reconnecting backends** with ClientConn reuse and jittered exponential backoff
 - **Two integration modes:** `BackendServer` (wrap `http.Handler`) and `RemoteHelper` (function-based)
@@ -133,7 +144,7 @@ sequenceDiagram
 
 ### Prerequisites
 
-- [Go](https://golang.org) (v1.16 or later)
+- [Go](https://golang.org) (v1.26.3 or later for the workspace; see `go.work`)
 - [protoc](https://grpc.io/docs/protoc-installation/) (for regenerating proto code if needed)
 - (Optional) QUIC-Go for HTTP/3 support
 - (Optional) Docker / Docker Compose for the fastest local demo
@@ -248,6 +259,7 @@ make build-tools   # Build ready-to-use CLI tools such as harpctl
 make test         # Run all tests
 make test-cover   # Tests with coverage report
 make test-race    # Tests with Go race detector
+make test-race-all # Race detector across all five workspace modules
 make run          # Build and start the proxy
 make run-gateway  # Build and start the gateway agent
 make demo         # Full end-to-end demo (proxy + backend + curl)
@@ -255,6 +267,11 @@ make demo-admin   # End-to-end demo with the web admin UI enabled
 make clean        # Remove build artifacts
 make help         # Show all available targets
 ```
+
+Header conversion measurements and tradeoffs are documented in
+[HTTP header conversion performance](docs/HEADER_PERFORMANCE.md).
+Parallel routing measurements are in
+[Concurrent request performance](docs/CONCURRENCY_PERFORMANCE.md).
 
 Override defaults with environment variables:
 
@@ -476,12 +493,14 @@ make build-gateway
 |-------|------|---------|-------------|
 | `name` | string | *required* | Human-readable service label |
 | `route` | string | *required* | Public path prefix registered with the proxy |
-| `upstream` | string | *required* | Local HTTP base URL to forward requests to |
+| `upstream` | string | *required* | Base URL using `http`, `https`, `ws`, `wss`, or `h2c` |
+| `unixSocket` | string | empty | Absolute Unix socket path; use with an `http` or `ws` upstream URL |
+| `upstreamHost` | string | upstream host | Override the HTTP Host header for virtual hosts |
 | `stripPrefix` | bool | `false` | Remove the route prefix before forwarding (e.g. `/pihole/admin/index` → `/admin/index`) |
 | `streaming` | bool | `false` | Enable chunked streaming relay for long-lived responses (SSE/token streams) |
-| `streamingType` | string | `chunked` | Stream response defaults: `chunked`, `sse`, `ndjson`, or `text`; setting it also enables streaming |
+| `streamingType` | string | `chunked` | `chunked`, `sse`, `ndjson`, `text`, `json-seq`, `csv`, `tsv`, `xml`, `binary`, `cbor`, `cbor-seq`, `msgpack`, or `protobuf`; supported MIME aliases also work; setting it enables streaming |
 | `addHeaders` | object | `{}` | Extra headers injected into every upstream request (auth tokens, API keys, …) |
-| `timeoutSeconds` | int | `30` | Per-request timeout; streaming routes use no timeout when set to `0` |
+| `timeoutSeconds` | int | `30` | Per-request timeout; streaming routes and WebSocket upgrades use no gateway timeout when set to `0` |
 
 ### How It Works
 
@@ -530,6 +549,9 @@ public request context and identify the proxy chain. WebSocket upgrades keep
 backend handlers also see `r.Host` from `X-Forwarded-Host` when available.
 
 See [cmd/harp-gateway/gateway-example.json](cmd/harp-gateway/gateway-example.json) for the full example config.
+For Unix sockets, HTTP/2, WebSockets, and binary streaming, see
+[Interfaces and formats](docs/INTERFACES_AND_FORMATS.md) and the
+[multi-interface gateway example](cmd/harp-gateway/gateway-interfaces.json).
 For a ready-to-use home-LLM setup, see [demos/llm-gateway](demos/llm-gateway/).
 
 ---

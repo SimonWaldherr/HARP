@@ -13,6 +13,9 @@ make test-all
 make build
 ```
 
+For changes to routing, balancing, shared state, or request concurrency, run
+`make test-race-all`. CI runs this target across all workspace modules.
+
 For Docker-related changes:
 
 ```bash

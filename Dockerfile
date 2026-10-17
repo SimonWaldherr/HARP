@@ -21,6 +21,7 @@ ENV CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH}
 RUN go build -trimpath -ldflags="-s -w" -o /out/harp-proxy .
 RUN go build -trimpath -ldflags="-s -w" -o /out/harp-gateway ./cmd/harp-gateway
 RUN go build -trimpath -ldflags="-s -w" -o /out/harpctl ./cmd/harpctl
+RUN go build -trimpath -ldflags="-s -w" -o /out/harp-tunnel ./cmd/harp-tunnel
 RUN go build -trimpath -ldflags="-s -w" -o /out/demo-headers ./demos/headers-go
 RUN go build -trimpath -ldflags="-s -w" -o /out/demo-webhook-catcher ./demos/webhook-catcher-go
 
@@ -35,6 +36,7 @@ RUN apk add --no-cache ca-certificates && \
 COPY --from=build /out/harp-proxy /usr/local/bin/harp-proxy
 COPY --from=build /out/harp-gateway /usr/local/bin/harp-gateway
 COPY --from=build /out/harpctl /usr/local/bin/harpctl
+COPY --from=build /out/harp-tunnel /usr/local/bin/harp-tunnel
 COPY --from=build /out/demo-headers /usr/local/bin/harp-demo-headers
 COPY --from=build /out/demo-webhook-catcher /usr/local/bin/harp-demo-webhook-catcher
 COPY deploy/configs/proxy.docker.json /etc/harp/config.json

@@ -32,11 +32,72 @@ incorrectly remove another entry on the first refresh and then run below capacit
 These are cache microbenchmarks, not end-to-end HTTP throughput measurements.
 Results vary with hardware, concurrency, and workload.
 
+## Avoiding work on cached and bodyless responses
+
+The HTTP handler now builds repeated Protobuf request headers and an internal
+backend request ID only when forwarding is necessary. Cache hits still perform
+route authentication and preserve the client-facing request ID. WebSocket
+upgrades continue to bypass the HTTP cache and retain their wire headers.
+
+HEAD, 204, and 304 responses no longer convert a legacy string body into bytes
+that will never be written. HEAD computes Content-Length directly from the
+selected body representation, including an explicitly empty binary body, and
+preserves an explicit Content-Length. This applies to cached and forwarded
+responses.
+
+The following comparison uses the same machine and Go version as above, with
+three 300 ms runs. Its baseline is `da72e0b` plus the existing uncommitted service,
+identity, and tunnel changes, immediately before the HTTP path optimization.
+
+| Workload | Before (median) | After (median) | Allocation change |
+| --- | ---: | ---: | --- |
+| Authenticated cached GET | 5,037 ns/op | 4,251 ns/op | 86 → 65 allocs/op; 5,619 → 4,594 B/op |
+| Authenticated cached HEAD | 5,115 ns/op | 4,415 ns/op | 86 → 64 allocs/op; 5,587 → 4,546 B/op |
+| Cached legacy HEAD, 1 MiB body | 83,244 ns/op | 725.7 ns/op | approximately 1,050,077 → 1,496 B/op |
+
+The first two benchmarks exercise the HTTP handler with an in-process request
+and recorder, a registered backend, and a warm cache. They include route Basic
+Auth and generation of a public request ID, but exclude network transport. The
+third isolates writing a cached HEAD response in the legacy protocol format.
+
+## Forwarding and header filtering
+
+The handler converts a request body into a cache-key string only for an actual
+cache lookup. POST requests and requests with caching disabled avoid this extra
+copy; the binary body and valid UTF-8 legacy body are still forwarded. HEAD
+cache lookups continue to use an empty body. The legacy response header map is
+now built only when saving a response to the cache.
+
+Hop-by-hop header checks use case-insensitive comparisons without allocating
+lowercase names. Filtering only lowercases names for custom Connection tokens
+when such tokens exist. Internal stream headers and Connection-nominated headers
+are still removed, and WebSocket upgrade handling retains its existing behavior.
+
+Measured on 2026-10-15 with Go 1.27.2, darwin/arm64, Apple M2 Max, 12 logical
+CPUs. Values are medians of three 300 ms runs. The baseline includes the batched
+Protobuf header conversion, immediately before these forwarding changes.
+
+| Workload | Before ns/op | After ns/op | Before allocs/op | After allocs/op | Before B/op | After B/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forwarded GET, cache disabled | 9,457 | 8,312 | 138 | 114 | 9,678 | 8,710 |
+| Forwarded POST, UTF-8 64 KiB | 37,872 | 27,593 | 143 | 118 | 206,516 | 139,960 |
+| Forwarded POST, binary 64 KiB | 27,988 | 18,540 | 142 | 117 | 140,926 | 74,364 |
+| Cached GET | 4,700 | 4,559 | 65 | 59 | 4,594 | 4,514 |
+| Cached HEAD | 4,714 | 4,581 | 64 | 58 | 4,546 | 4,466 |
+
+The forwarding benchmark uses an authenticated route, an in-process backend
+stream, eight response headers, and an HTTP recorder. It excludes gRPC encoding
+and network transport. POST measurements disable caching and recreate the body
+reader for each request. The binary payload is invalid UTF-8, so the legacy
+string field stays empty. These results do not establish end-to-end throughput.
+
 ## Reproduce
 
 ```sh
 go test -run '^$' -bench '^BenchmarkMemoryCache$' -benchmem -benchtime=200ms -count=3 .
 go test -race -run '^TestMemoryCache' .
+go test -run '^$' -bench 'Benchmark(HTTPHandlerCacheHit|CachedLegacyHEAD)$' -benchmem -benchtime=300ms -count=3 .
+go test -run '^$' -bench '^BenchmarkHTTPHandlerForwarded$' -benchmem -benchtime=300ms -count=3 .
 ```
 
 The eviction benchmark cycles through capacity plus one keys. The refresh

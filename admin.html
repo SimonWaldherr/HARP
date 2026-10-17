@@ -120,6 +120,19 @@ button {
     </article>
 
     <article class="panel span-12">
+      <h2>Connections</h2>
+      <table>
+        <thead><tr><th>Backend / Node</th><th>Authentication / Protocol</th><th>State / Lease</th><th>Inflight / Limit / Weight</th><th>Sent / Received</th></tr></thead>
+        <tbody id="connections"></tbody>
+      </table>
+      <h2>Node approvals</h2>
+      <table>
+        <thead><tr><th>Node</th><th>State</th><th>Tags</th></tr></thead>
+        <tbody id="nodes"></tbody>
+      </table>
+    </article>
+
+    <article class="panel span-12">
       <h2>Configuration</h2>
       <div class="runtime" id="config"></div>
     </article>
@@ -136,6 +149,16 @@ function metricKey(data, suffix) {
 }
 
 function render(data) {
+  $("connections").innerHTML = (data.connections || []).map(c =>
+    "<tr><td>" + escapeHTML(c.nodeId || c.name || c.id) + "</td><td>" + escapeHTML(c.authentication) + " / " + (c.protocolVersion ? "v" + fmt(c.protocolVersion) : "legacy") +
+    "</td><td>" + (c.draining ? "Draining" : c.ready === false ? "Not ready" : c.selectable === false ? "Unavailable" : "Ready") +
+    (c.leaseExpiresAt ? "<br>" + escapeHTML(new Date(c.leaseExpiresAt).toLocaleTimeString()) : "") +
+    "</td><td>" + fmt(c.inflight) + " / " + (c.maxInflight ? fmt(c.maxInflight) : "∞") + " / " + fmt(c.weight || 1) +
+    "</td><td>" + fmt(c.bytesSent) + " / " + fmt(c.bytesReceived) + " B</td></tr>"
+  ).join("") || '<tr><td colspan="5" class="empty">No connections</td></tr>';
+  $("nodes").innerHTML = (data.nodes || []).map(n =>
+    "<tr><td>" + escapeHTML(n.id) + "</td><td>" + escapeHTML(n.state) + "</td><td>" + escapeHTML((n.tags || []).join(", ")) + "</td></tr>"
+  ).join("") || '<tr><td colspan="3" class="empty">No public-key identities configured</td></tr>';
   $("status").textContent = data.status || "unknown";
   $("backends").textContent = fmt(data.counters && data.counters.activeConnections);
   $("requests").textContent = fmt(data.counters && data.counters.requestsTotal);

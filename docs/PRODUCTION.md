@@ -3,6 +3,9 @@
 HARP is useful when backends cannot be reached directly by a public proxy.
 Backends connect outward over gRPC and register the routes they serve.
 
+For optional per-node public keys, live revocation, enrollment, verified gateway
+TLS, and fallback relays, see [Identity and relay failover](IDENTITY.md).
+
 ## Baseline Deployment
 
 Run HARP behind an established edge proxy or load balancer when possible:
@@ -48,6 +51,9 @@ not cached. Use conservative TTLs for authenticated or frequently changing
 routes.
 
 ## Load Balancing
+
+See [Versioned services and leases](SERVICES.md) for optional weighted strategies,
+health/readiness, drain mode, per-replica limits, and retained offline service IDs.
 
 When multiple backends register the same domain/path route, HARP creates one
 route pool.

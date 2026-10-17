@@ -2,12 +2,80 @@ package harpserver
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net/http"
+	"sync"
 	"testing"
+	"time"
 
 	pb "github.com/SimonWaldherr/HARP/harp"
 )
+
+type contextProxyClient struct {
+	stubProxyClient
+	ctx context.Context
+}
+
+func (s *contextProxyClient) Context() context.Context { return s.ctx }
+
+func TestHandlersCancelWithStream(t *testing.T) {
+	for _, kind := range []string{"handler", "helper"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stream := &contextProxyClient{ctx: ctx}
+			started, finished := make(chan struct{}), make(chan struct{})
+			stop := make(chan struct{})
+			cancelled := make(chan error, 1)
+			handle := func(req *http.Request) {
+				close(started)
+				select {
+				case <-req.Context().Done():
+					cancelled <- req.Context().Err()
+				case <-stop:
+				}
+			}
+			req := &pb.HTTPRequest{Method: "GET", Url: "/api", Timestamp: time.Now().UnixNano()}
+			go func() {
+				defer close(finished)
+				if kind == "handler" {
+					server := &BackendServer{Handler: http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { handle(r) })}
+					server.handleRequest(stream, req, nil, &sync.Mutex{}, nil, nil)
+				} else {
+					helper := &RemoteHelper{}
+					helper.handleRequest(stream, req, map[string]HelperRoute{"/api": {Handler: func(r *http.Request) (int, map[string]string, string) {
+						handle(r)
+						return http.StatusOK, nil, ""
+					}}}, &sync.Mutex{})
+				}
+			}()
+			defer func() {
+				close(stop)
+				select {
+				case <-finished:
+				case <-time.After(time.Second):
+					t.Error("handler did not stop")
+				}
+			}()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("handler did not start")
+			}
+			cancel()
+			select {
+			case err := <-cancelled:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("unexpected cancellation: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("stream cancellation did not reach handler")
+			}
+		})
+	}
+}
 
 func TestResponseRecorder(t *testing.T) {
 	rr := newResponseRecorder()
@@ -41,12 +109,12 @@ func TestResponseRecorder(t *testing.T) {
 func TestStreamingResponseWriterFlushesChunks(t *testing.T) {
 	type sentChunk struct {
 		status  int
-		headers map[string]string
+		headers http.Header
 		body    string
 		end     bool
 	}
 	var chunks []sentChunk
-	writer := newStreamingResponseWriter(func(statusCode int, headers map[string]string, body string, end bool) error {
+	writer := newStreamingResponseWriter(func(statusCode int, headers http.Header, body string, end bool) error {
 		chunks = append(chunks, sentChunk{status: statusCode, headers: headers, body: body, end: end})
 		return nil
 	})
@@ -70,7 +138,7 @@ func TestStreamingResponseWriterFlushesChunks(t *testing.T) {
 	if chunks[0].status != http.StatusAccepted {
 		t.Fatalf("expected status %d, got %d", http.StatusAccepted, chunks[0].status)
 	}
-	if chunks[0].headers["Content-Type"] != "text/event-stream" {
+	if chunks[0].headers.Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("expected first chunk headers to include content type")
 	}
 	if chunks[1].headers != nil {

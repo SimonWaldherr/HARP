@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -41,29 +42,37 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/protobuf/proto"
 )
 
 // Config holds proxy configuration parameters.
 type Config struct {
-	CompatibilityMode     string                    `json:"compatibilityMode"`
-	GRPCPort              string                    `json:"grpcPort"`
-	HTTPPort              string                    `json:"httpPort"`
-	HTTP3Port             string                    `json:"http3Port"`
-	EnableGRPCTLS         bool                      `json:"enableGRPCTLS"`
-	GRPCTLSCert           string                    `json:"grpcTLSCert"`
-	GRPCTLSKey            string                    `json:"grpcTLSKey"`
-	EnableHTTPS           bool                      `json:"enableHTTPS"`
-	HTTPSCert             string                    `json:"httpsCert"`
-	HTTPSKey              string                    `json:"httpsKey"`
-	EnableHTTP3           bool                      `json:"enableHTTP3"`
-	EnableCache           bool                      `json:"enableCache"`
-	CacheType             string                    `json:"cacheType"`
-	DiskCacheDir          string                    `json:"diskCacheDir"`
-	CacheTTL              string                    `json:"cacheTTL"`
-	CacheMaxItems         int                       `json:"cacheMaxItems"`
-	AllowedRegistration   []AllowedRegistrationRule `json:"allowedRegistration"`
-	LogLevel              string                    `json:"logLevel"`
-	LoadBalancingStrategy string                    `json:"loadBalancingStrategy"`
+	EnablePrivateTunnels        bool                      `json:"enablePrivateTunnels"`
+	PrivateTunnels              []PrivateTunnelRule       `json:"privateTunnels"`
+	PrivateTunnelMaxConnections int                       `json:"privateTunnelMaxConnections"`
+	MaxServices                 int                       `json:"maxServices"`
+	GRPCTLSClientCA             string                    `json:"grpcTLSClientCA"`
+	IdentityPolicy              IdentityPolicy            `json:"identityPolicy"`
+	IdentityPolicyFile          string                    `json:"identityPolicyFile"`
+	CompatibilityMode           string                    `json:"compatibilityMode"`
+	GRPCPort                    string                    `json:"grpcPort"`
+	HTTPPort                    string                    `json:"httpPort"`
+	HTTP3Port                   string                    `json:"http3Port"`
+	EnableGRPCTLS               bool                      `json:"enableGRPCTLS"`
+	GRPCTLSCert                 string                    `json:"grpcTLSCert"`
+	GRPCTLSKey                  string                    `json:"grpcTLSKey"`
+	EnableHTTPS                 bool                      `json:"enableHTTPS"`
+	HTTPSCert                   string                    `json:"httpsCert"`
+	HTTPSKey                    string                    `json:"httpsKey"`
+	EnableHTTP3                 bool                      `json:"enableHTTP3"`
+	EnableCache                 bool                      `json:"enableCache"`
+	CacheType                   string                    `json:"cacheType"`
+	DiskCacheDir                string                    `json:"diskCacheDir"`
+	CacheTTL                    string                    `json:"cacheTTL"`
+	CacheMaxItems               int                       `json:"cacheMaxItems"`
+	AllowedRegistration         []AllowedRegistrationRule `json:"allowedRegistration"`
+	LogLevel                    string                    `json:"logLevel"`
+	LoadBalancingStrategy       string                    `json:"loadBalancingStrategy"`
 
 	// New optimization settings
 	MaxConcurrentRequests   int      `json:"maxConcurrentRequests"`
@@ -101,6 +110,7 @@ type AllowedRegistrationRule struct {
 }
 
 type compiledAllowedRegistrationRule struct {
+	methods  []string
 	pattern  *regexp.Regexp
 	route    string
 	key      string
@@ -141,9 +151,11 @@ var (
 )
 
 const (
-	loadBalancingRoundRobin = "round_robin"
-	loadBalancingFirst      = "first"
-	loadBalancingLeast      = "least_connections"
+	loadBalancingRoundRobin    = "round_robin"
+	loadBalancingFirst         = "first"
+	loadBalancingLeast         = "least_connections"
+	loadBalancingWeighted      = "weighted_round_robin"
+	loadBalancingWeightedLeast = "weighted_least_connections"
 )
 
 var schedulerMetricNames = []string{
@@ -635,14 +647,23 @@ func writeCachedResponse(w http.ResponseWriter, method string, resp *pb.HTTPResp
 	respHeaders := filterInternalHTTPHeaders(pb.HTTPHeaderFromProto(resp.Headers, resp.HeaderValues))
 	appendVia(respHeaders)
 	copyHTTPHeaders(w.Header(), respHeaders)
-	respBody := pb.BodyBytesFromProto(resp.Body, resp.BodyBytes)
 	if method == http.MethodHead && respHeaders.Get("Content-Length") == "" && responseBodyAllowed(http.MethodGet, status) {
-		w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
+		w.Header().Set("Content-Length", strconv.Itoa(responseBodyLength(resp)))
 	}
 	w.WriteHeader(status)
-	if responseBodyAllowed(method, status) && len(respBody) > 0 {
-		_, _ = w.Write(respBody)
+	if responseBodyAllowed(method, status) {
+		if respBody := pb.BodyBytesFromProto(resp.Body, resp.BodyBytes); len(respBody) > 0 {
+			_, _ = w.Write(respBody)
+		}
 	}
+}
+
+// Count either wire representation without copying a legacy string body.
+func responseBodyLength(resp *pb.HTTPResponse) int {
+	if resp.BodyBytes != nil {
+		return len(resp.BodyBytes)
+	}
+	return len(resp.Body)
 }
 
 // getCacheKey computes a key for caching.
@@ -729,20 +750,38 @@ func lowerASCII(char byte) byte {
 
 // --- Global registries for backends and pending responses ---
 type backendConn struct {
-	stream   pb.HarpService_ProxyServer
-	routes   []registeredRoute
-	mu       sync.Mutex // protects stream writes
-	failed   atomic.Bool
-	inflight atomic.Int64
+	protocolVersion uint32
+	capabilities    []string
+	lease           *serviceLease
+	weight          uint32
+	maxInflight     int64
+	unready         atomic.Bool
+	draining        atomic.Bool
+	id              string
+	nodeID          string
+	name            string
+	connectedAt     time.Time
+	lastActivity    atomic.Int64
+	bytesSent       atomic.Int64
+	bytesReceived   atomic.Int64
+	stream          pb.HarpService_ProxyServer
+	routes          []registeredRoute
+	mu              sync.Mutex // protects stream writes
+	failed          atomic.Bool
+	inflight        atomic.Int64
 }
 
 type backendPool struct {
-	route registeredRoute
-	conns []*backendConn
-	next  uint64
+	balancingMu     sync.Mutex
+	weightedCurrent map[*backendConn]int64
+	managed         bool
+	route           registeredRoute
+	conns           []*backendConn
+	next            uint64
 }
 
 type registeredRoute struct {
+	methods       []string
 	name          string
 	pattern       *regexp.Regexp // legacy combined domain+path pattern
 	domainPattern *regexp.Regexp
@@ -754,11 +793,15 @@ type registeredRoute struct {
 }
 
 type routeSnapshot struct {
-	Name      string `json:"name"`
-	Domain    string `json:"domain"`
-	Path      string `json:"path"`
-	Protected bool   `json:"protected"`
-	Backends  int    `json:"backends"`
+	Version   uint32   `json:"version"`
+	Mode      string   `json:"mode"`
+	ID        string   `json:"id"`
+	Methods   []string `json:"methods,omitempty"`
+	Name      string   `json:"name"`
+	Domain    string   `json:"domain"`
+	Path      string   `json:"path"`
+	Protected bool     `json:"protected"`
+	Backends  int      `json:"backends"`
 }
 
 type cachedRouteSnapshot struct {
@@ -835,6 +878,8 @@ type adminCounterSnapshot struct {
 }
 
 type adminStatusResponse struct {
+	Connections      []connectionSnapshot  `json:"connections"`
+	Nodes            []nodeSnapshot        `json:"nodes"`
 	Status           string                `json:"status"`
 	Uptime           float64               `json:"uptime"`
 	Proxy            adminProxySnapshot    `json:"proxy"`
@@ -892,7 +937,7 @@ func (s *shardedStore[V]) shard(key string) *shardedStoreShard[V] {
 }
 
 var (
-	backendsMu sync.RWMutex
+	backendsMu backendRegistryMutex
 	// Map route key to a pool of backend connections serving that route.
 	backends            = make(map[string]*backendPool)
 	backendIndex        []*backendPool
@@ -1006,6 +1051,10 @@ func registeredRoutesSnapshot() []routeSnapshot {
 	for _, pool := range backends {
 		route := pool.route
 		routes = append(routes, routeSnapshot{
+			Version:   pb.ServiceProtocolVersion,
+			Mode:      "http",
+			ID:        serviceID(route.domain, route.path),
+			Methods:   route.methods,
 			Name:      route.name,
 			Domain:    route.domain,
 			Path:      route.path,
@@ -1083,8 +1132,10 @@ func adminStatusHandler(w http.ResponseWriter, r *http.Request) {
 
 	runtimeStats := currentMonitoringRuntimeSnapshot()
 	resp := adminStatusResponse{
-		Status: "healthy",
-		Uptime: time.Since(startTime).Seconds(),
+		Connections: connectionSnapshots(),
+		Nodes:       nodeSnapshots(),
+		Status:      "healthy",
+		Uptime:      time.Since(startTime).Seconds(),
 		Proxy: adminProxySnapshot{
 			GRPCPort:                config.GRPCPort,
 			HTTPPort:                config.HTTPPort,
@@ -1220,6 +1271,7 @@ func registerAdminHandlers(mux *http.ServeMux) {
 	mux.HandleFunc(path, adminUIHandler)
 	mux.HandleFunc(path+"/", adminUIHandler)
 	mux.HandleFunc(path+"/api/status", adminStatusHandler)
+	mux.HandleFunc(path+"/api/services/", adminDeleteServiceHandler)
 }
 
 //go:embed admin.html
@@ -1293,22 +1345,26 @@ type harpService struct {
 }
 
 func (s *harpService) Proxy(stream pb.HarpService_ProxyServer) error {
-	// Expect first message to be a Registration.
-	msg, err := stream.Recv()
+	reg, node, policy, err := authenticateRegistration(stream)
 	if err != nil {
 		logError("Error receiving registration: %v", err)
 		return err
 	}
-	reg := msg.GetRegistration()
-	if reg == nil {
-		return fmt.Errorf("expected registration message")
-	}
+	rules := make(map[*pb.Route]compiledAllowedRegistrationRule)
 
 	// Check each route against allowedRegistration rules.
 	allowedRoutes := []*pb.Route{}
 	for _, r := range reg.Routes {
-		if _, ok := allowedRegistrationFor(r.Path, reg.Key); ok {
+		if r == nil {
+			continue
+		}
+		rule, ok := allowedRegistrationFor(r.Path, reg.Key)
+		if node != nil {
+			rule, ok = policy.authorize(*node, effectiveDomain(reg, r), r.Path)
+		}
+		if ok {
 			allowedRoutes = append(allowedRoutes, r)
+			rules[r] = rule
 		}
 	}
 	if len(allowedRoutes) == 0 {
@@ -1319,7 +1375,25 @@ func (s *harpService) Proxy(stream pb.HarpService_ProxyServer) error {
 	logInfo("Accepted registration from backend: %s (routes: %d)", reg.Name, len(reg.Routes))
 
 	// Create backend connection.
-	conn := &backendConn{stream: stream}
+	conn := &backendConn{stream: stream, id: uuid.New().String(), name: reg.Name, connectedAt: time.Now()}
+	registrationResult, err := negotiateServices(reg, conn)
+	if err != nil {
+		return err
+	}
+	conn.lastActivity.Store(time.Now().UnixNano())
+	conn.failed.Store(true) // selectable only after registration is acknowledged
+	if node != nil {
+		conn.nodeID = node.ID
+	}
+	defer func() {
+		conn.failed.Store(true)
+		backendsMu.Lock()
+		for _, route := range conn.routes {
+			removeBackendFromPool(backendKey(route.domain, route.path), conn)
+		}
+		backendsMu.Unlock()
+	}()
+	accepted := []*pb.Route{}
 	for _, r := range reg.Routes {
 		routeDomain := r.Domain
 		if routeDomain == "" {
@@ -1337,8 +1411,9 @@ func (s *harpService) Proxy(stream pb.HarpService_ProxyServer) error {
 			logError("Error compiling route %s: %v", r.Path, err)
 			continue
 		}
-		authRule, _ := allowedRegistrationFor(r.Path, reg.Key)
+		authRule := rules[r]
 		route := registeredRoute{
+			methods:       authRule.methods,
 			name:          r.Name,
 			pattern:       pattern,
 			domainPattern: domainPattern,
@@ -1356,31 +1431,50 @@ func (s *harpService) Proxy(stream pb.HarpService_ProxyServer) error {
 			continue
 		}
 		conn.routes = append(conn.routes, route)
+		accepted = append(accepted, r)
+		registrationResult.Services = append(registrationResult.Services, serviceDescriptor(r, routeDomain))
 		logDebug("Registered route: %s%s", routeDomain, r.Path)
 	}
 	if len(conn.routes) == 0 {
 		return fmt.Errorf("no route capacity available")
 	}
+	registrationResult.Routes = accepted
+	if node != nil || conn.protocolVersion > 0 {
+		if err := stream.Send(&pb.ServerMessage{Payload: &pb.ServerMessage_RegistrationResult{RegistrationResult: registrationResult}}); err != nil {
+			return err
+		}
+	}
+	conn.failed.Store(false)
 
 	metrics.BackendsRegistered.Add(1)
+	defer metrics.BackendsRegistered.Add(-1)
 	metrics.ActiveConnections.Add(1)
 	defer metrics.ActiveConnections.Add(-1)
 
 	// Launch a goroutine to receive HTTP responses from the backend.
+	receivedDone := make(chan struct{})
 	go func() {
+		defer close(receivedDone)
 		for {
 			clientMsg, err := stream.Recv()
 			if err != nil {
 				logWarn("Backend %s disconnected: %v", reg.Name, err)
 				conn.failed.Store(true)
-				// Cleanup backend registration
-				backendsMu.Lock()
-				for _, route := range conn.routes {
-					removeBackendFromPool(backendKey(route.domain, route.path), conn)
-				}
-				backendsMu.Unlock()
-				metrics.BackendsRegistered.Add(-1)
 				return
+			}
+			conn.lastActivity.Store(time.Now().UnixNano())
+			conn.bytesReceived.Add(int64(proto.Size(clientMsg)))
+			if renewal := clientMsg.GetLeaseRenewal(); renewal != nil {
+				result, err := conn.renewLease(renewal, time.Now())
+				if err != nil {
+					conn.failed.Store(true)
+					return
+				}
+				if err := sendBackendMessage(conn, &pb.ServerMessage{Payload: &pb.ServerMessage_LeaseResult{LeaseResult: result}}); err != nil {
+					conn.failed.Store(true)
+					return
+				}
+				continue
 			}
 			httpResp := clientMsg.GetHttpResponse()
 			if httpResp == nil {
@@ -1405,7 +1499,43 @@ func (s *harpService) Proxy(stream pb.HarpService_ProxyServer) error {
 		}
 	}()
 
-	<-stream.Context().Done()
+	if node != nil || conn.lease != nil {
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		lastPolicyCheck := time.Now()
+		for {
+			select {
+			case <-receivedDone:
+				return nil
+			case <-stream.Context().Done():
+				return nil
+			case <-ticker.C:
+				if err := conn.leaseExpired(time.Now()); err != nil {
+					conn.failed.Store(true)
+					return err
+				}
+				if node == nil || time.Since(lastPolicyCheck) < time.Second {
+					continue
+				}
+				lastPolicyCheck = time.Now()
+				current, err := readIdentityPolicy(config)
+				n, ok := current.node(node.ID, reg.PublicKey, time.Now())
+				valid := err == nil && ok
+				for _, route := range conn.routes {
+					rule, allowed := current.authorize(n, route.domain, route.path)
+					valid = valid && allowed && rule.username == route.username && rule.password == route.password && slices.Equal(rule.methods, route.methods)
+				}
+				if !valid {
+					conn.failed.Store(true)
+					return fmt.Errorf("identity or publication policy changed; reconnect required")
+				}
+			}
+		}
+	}
+	select {
+	case <-stream.Context().Done():
+	case <-receivedDone:
+	}
 	logInfo("gRPC stream closed for backend: %s", reg.Name)
 	return nil
 }
@@ -1417,9 +1547,17 @@ func backendKey(domain, path string) string {
 func addBackendToPool(key string, route registeredRoute, conn *backendConn) bool {
 	pool, ok := backends[key]
 	if !ok {
+		limit := config.MaxServices
+		if limit == 0 {
+			limit = 10000
+		}
+		if conn.protocolVersion > 0 && len(backends) >= limit {
+			return false
+		}
 		pool = &backendPool{
-			route: route,
-			conns: []*backendConn{conn},
+			managed: conn.protocolVersion > 0,
+			route:   route,
+			conns:   []*backendConn{conn},
 		}
 		backends[key] = pool
 		backendIndex = append(backendIndex, pool)
@@ -1431,6 +1569,14 @@ func addBackendToPool(key string, route registeredRoute, conn *backendConn) bool
 		routeSnapshotGeneration.Add(1)
 		return true
 	}
+	// Identity-backed replicas may only join a pool with the same access policy.
+	if len(pool.conns) == 0 {
+		pool.route = route
+	} else if conn.nodeID != "" || pool.conns[0].nodeID != "" || conn.protocolVersion > 0 || pool.managed {
+		if route.username != pool.route.username || route.password != pool.route.password || !slices.Equal(route.methods, pool.route.methods) {
+			return false
+		}
+	}
 	for _, existing := range pool.conns {
 		if existing == conn {
 			return true
@@ -1440,6 +1586,7 @@ func addBackendToPool(key string, route registeredRoute, conn *backendConn) bool
 		return false
 	}
 	pool.conns = append(pool.conns, conn)
+	pool.managed = pool.managed || conn.protocolVersion > 0
 	routeSnapshotGeneration.Add(1)
 	return true
 }
@@ -1452,11 +1599,17 @@ func removeBackendFromPool(key string, conn *backendConn) {
 	for i, existing := range pool.conns {
 		if existing == conn {
 			pool.conns = append(pool.conns[:i], pool.conns[i+1:]...)
+			pool.balancingMu.Lock()
+			delete(pool.weightedCurrent, conn)
+			pool.balancingMu.Unlock()
 			routeSnapshotGeneration.Add(1)
 			break
 		}
 	}
 	if len(pool.conns) == 0 {
+		if pool.managed {
+			return
+		} // service resource survives loss of its last endpoint
 		delete(backends, key)
 		for i, indexedPool := range backendIndex {
 			if indexedPool == pool {
@@ -1631,7 +1784,7 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Find the best matching backend (longest path wins).
-	chosen, matchedRoute, routeAuth := matchBackend(r.Host, r.URL.Path)
+	chosen, matchedRoute, routeAuth := reserveBackend(r.Host, r.URL.Path)
 
 	if matchedRoute != "" {
 		requestRouteMetrics = routeAuth.metrics
@@ -1641,20 +1794,15 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if chosen == nil {
+		if matchedRoute != "" {
+			http.Error(w, "Service temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		logWarn("No matching route for %s", r.URL.String())
 		http.NotFound(w, r)
 		return
 	}
-
-	authenticatedRoute := false
-	if routeAuth.password != "" {
-		if !requireBasicAuth(w, r, routeAuth.username, routeAuth.password, "HARP Route") {
-			return
-		}
-		authenticatedRoute = true
-	}
 	inflightConn := chosen
-	inflightConn.inflight.Add(1)
 	metrics.InflightRequests.Add(1)
 	defer func() {
 		if inflightConn != nil {
@@ -1662,6 +1810,19 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		metrics.InflightRequests.Add(-1)
 	}()
+
+	authenticatedRoute := false
+	if len(routeAuth.methods) > 0 && !slices.Contains(routeAuth.methods, r.Method) {
+		w.Header().Set("Allow", strings.Join(routeAuth.methods, ", "))
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if routeAuth.password != "" {
+		if !requireBasicAuth(w, r, routeAuth.username, routeAuth.password, "HARP Route") {
+			return
+		}
+		authenticatedRoute = true
+	}
 
 	bodyBytes, err := readRequestBody(r, config.MaxRequestBodySize)
 	if err != nil {
@@ -1672,9 +1833,6 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Error reading body", http.StatusBadRequest)
 		return
 	}
-	bodyStr := string(bodyBytes)
-
-	reqID := uuid.New().String()
 	edgeRequestID := requestIDFromRequest(r)
 	w.Header().Set("X-Request-ID", edgeRequestID)
 	forwardHeaders := forwardedRequestHeaders(r)
@@ -1683,25 +1841,18 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	setHTTPHeaderDefault(forwardHeaders, "X-Request-ID", edgeRequestID)
 	headers := pb.HeaderMapFromHTTP(forwardHeaders)
-	headerValues := pb.HeaderValuesFromHTTP(forwardHeaders)
 	if authenticatedRoute {
 		delete(headers, "Authorization")
-		headerValues = removeHeaderValues(headerValues, "Authorization")
-	}
-
-	if isWS {
-		handleWebSocket(w, r, chosen, headers, headerValues)
-		return
 	}
 
 	cacheMethod, cacheLookup := cacheLookupMethod(r.Method)
-	cacheLookup = cacheLookup && config.EnableCache && cacheStore != nil
+	cacheLookup = cacheLookup && !isWS && config.EnableCache && cacheStore != nil
 	cacheStoreResponse := cacheLookup && r.Method == http.MethodGet
 	var cacheKey string
 	if cacheLookup {
-		cacheBody := bodyStr
-		if r.Method == http.MethodHead {
-			cacheBody = ""
+		var cacheBody string
+		if r.Method != http.MethodHead {
+			cacheBody = string(bodyBytes)
 		}
 		cacheKey = getCacheKey(cacheMethod, r.URL.String(), headers, cacheBody)
 		if resp, ok := cacheStore.Get(cacheKey); ok {
@@ -1713,13 +1864,24 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		metrics.CacheMisses.Add(1)
 	}
 
+	// Only backend-bound requests need the repeated wire headers and internal ID.
+	headerValues := pb.HeaderValuesFromHTTP(forwardHeaders)
+	if authenticatedRoute {
+		headerValues = removeHeaderValues(headerValues, "Authorization")
+	}
+	if isWS {
+		handleWebSocket(w, r, chosen, headers, headerValues)
+		return
+	}
+	reqID := uuid.New().String()
+
 	// Build an HTTPRequest message.
 	httpReq := &pb.HTTPRequest{
 		Method:       r.Method,
 		Url:          r.URL.String(),
 		Headers:      headers,
 		HeaderValues: headerValues,
-		Body:         bodyStr,
+		Body:         pb.BodyStringForLegacy(bodyBytes),
 		BodyBytes:    bodyBytes,
 		RequestId:    reqID,
 		Timestamp:    time.Now().UnixNano(),
@@ -1740,11 +1902,10 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		inflightConn.inflight.Add(-1)
 		inflightConn = nil
 		if isIdempotentMethod(r.Method) {
-			if replacement, _, _ := matchBackend(r.Host, r.URL.Path); replacement != nil && replacement != chosen {
+			if replacement, _, _ := reserveBackend(r.Host, r.URL.Path); replacement != nil {
 				logWarn("Backend send failed; retrying %s %s on another pooled connection", r.Method, r.URL.Path)
 				chosen = replacement
 				inflightConn = replacement
-				inflightConn.inflight.Add(1)
 				err = sendBackendMessage(chosen, serverMsg)
 				if err != nil {
 					chosen.failed.Store(true)
@@ -1786,14 +1947,16 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		if isStream {
 			applyStreamDefaultsHTTP(firstHTTPHeaders, streamTypeFromResponse(resp))
 		}
-		firstHeaders := pb.HeaderMapFromHTTP(firstHTTPHeaders)
 		var bodyBytesBuilder []byte
 		wroteHeaders := false
 		for {
-			respBody := pb.BodyBytesFromProto(resp.Body, resp.BodyBytes)
+			var respBody []byte
+			if bodyAllowed {
+				respBody = pb.BodyBytesFromProto(resp.Body, resp.BodyBytes)
+			}
 			if !wroteHeaders {
 				if r.Method == http.MethodHead && firstHTTPHeaders.Get("Content-Length") == "" && responseBodyAllowed(http.MethodGet, firstStatus) {
-					firstHTTPHeaders.Set("Content-Length", strconv.Itoa(len(respBody)))
+					firstHTTPHeaders.Set("Content-Length", strconv.Itoa(responseBodyLength(resp)))
 				}
 				copyHTTPHeaders(w.Header(), firstHTTPHeaders)
 				w.WriteHeader(firstStatus)
@@ -1814,9 +1977,9 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 				if cacheStoreResponse && !isStream {
 					cacheStore.Set(cacheKey, &pb.HTTPResponse{
 						Status:       int32(firstStatus),
-						Headers:      firstHeaders,
+						Headers:      pb.HeaderMapFromHTTP(firstHTTPHeaders),
 						HeaderValues: pb.HeaderValuesFromHTTP(firstHTTPHeaders),
-						Body:         string(bodyBytesBuilder),
+						Body:         pb.BodyStringForLegacy(bodyBytesBuilder),
 						BodyBytes:    bodyBytesBuilder,
 					})
 				}
@@ -1846,6 +2009,10 @@ func sendBackendMessage(conn *backendConn, msg *pb.ServerMessage) error {
 	conn.mu.Lock()
 	err := conn.stream.Send(msg)
 	conn.mu.Unlock()
+	if err == nil {
+		conn.lastActivity.Store(time.Now().UnixNano())
+		conn.bytesSent.Add(int64(proto.Size(msg)))
+	}
 	return err
 }
 
@@ -1881,18 +2048,28 @@ func resetTimer(timer *time.Timer, timeout time.Duration) {
 }
 
 type routeAuthConfig struct {
+	methods  []string
 	username string
 	password string
 	metrics  *routeMetrics
 }
 
 func matchBackend(host, path string) (*backendConn, string, routeAuthConfig) {
+	return matchBackendWithReservation(host, path, false)
+}
+
+func matchBackendWithReservation(host, path string, reserve bool) (*backendConn, string, routeAuthConfig) {
 	requestHost := routeHost(host)
 
-	backendsMu.RLock()
-	defer backendsMu.RUnlock()
+	readMu := &backendsMu.monitoring
+	if reserve {
+		readMu = backendsMu.readLock()
+	} else {
+		readMu.RLock()
+	}
+	defer readMu.RUnlock()
 	if backendIndexedPools == len(backends) {
-		if conn, route, auth, ok := matchBackendByPathIndex(requestHost, path); ok {
+		if conn, route, auth, ok := matchBackendByPathIndex(requestHost, path, reserve); ok {
 			return conn, route, auth
 		}
 		return nil, "", routeAuthConfig{}
@@ -1912,7 +2089,7 @@ func matchBackend(host, path string) (*backendConn, string, routeAuthConfig) {
 	}
 	for _, pool := range pools {
 		route := pool.route
-		if len(pool.conns) == 0 || (route.pattern == nil && !matchesRegisteredRoute(path, route.path)) {
+		if (len(pool.conns) == 0 && !pool.managed) || (route.pattern == nil && !matchesRegisteredRoute(path, route.path)) {
 			continue
 		}
 		domainMatches := false
@@ -1927,23 +2104,26 @@ func matchBackend(host, path string) (*backendConn, string, routeAuthConfig) {
 		if !domainMatches {
 			continue
 		}
-		auth := routeAuthConfig{username: route.username, password: route.password, metrics: route.metrics}
-		if conn := selectBackendConnection(pool); conn != nil {
+		auth := routeAuthConfig{username: route.username, password: route.password, metrics: route.metrics, methods: route.methods}
+		if conn := selectBackendForRequest(pool, reserve); conn != nil {
 			return conn, route.path, auth
+		}
+		if pool.managed {
+			return nil, route.path, auth
 		}
 	}
 	return nil, "", routeAuthConfig{}
 }
 
-func matchBackendByPathIndex(host, path string) (*backendConn, string, routeAuthConfig, bool) {
-	if conn, route, auth, ok := matchBackendPools(backendPathIndex[path], host, path); ok {
+func matchBackendByPathIndex(host, path string, reserve bool) (*backendConn, string, routeAuthConfig, bool) {
+	if conn, route, auth, ok := matchBackendPools(backendPathIndex[path], host, path, reserve); ok {
 		return conn, route, auth, true
 	}
 
 	searchEnd := len(path)
 	if searchEnd > 1 && path[searchEnd-1] == '/' {
 		searchEnd--
-		if conn, route, auth, ok := matchBackendPools(backendPathIndex[path[:searchEnd]], host, path); ok {
+		if conn, route, auth, ok := matchBackendPools(backendPathIndex[path[:searchEnd]], host, path, reserve); ok {
 			return conn, route, auth, true
 		}
 	}
@@ -1953,15 +2133,15 @@ func matchBackendByPathIndex(host, path string) (*backendConn, string, routeAuth
 			break
 		}
 		if slash == 0 {
-			if conn, route, auth, ok := matchBackendPools(backendPathIndex["/"], host, path); ok {
+			if conn, route, auth, ok := matchBackendPools(backendPathIndex["/"], host, path, reserve); ok {
 				return conn, route, auth, true
 			}
 			break
 		}
-		if conn, route, auth, ok := matchBackendPools(backendPathIndex[path[:slash+1]], host, path); ok {
+		if conn, route, auth, ok := matchBackendPools(backendPathIndex[path[:slash+1]], host, path, reserve); ok {
 			return conn, route, auth, true
 		}
-		if conn, route, auth, ok := matchBackendPools(backendPathIndex[path[:slash]], host, path); ok {
+		if conn, route, auth, ok := matchBackendPools(backendPathIndex[path[:slash]], host, path, reserve); ok {
 			return conn, route, auth, true
 		}
 		searchEnd = slash
@@ -1969,10 +2149,10 @@ func matchBackendByPathIndex(host, path string) (*backendConn, string, routeAuth
 	return nil, "", routeAuthConfig{}, false
 }
 
-func matchBackendPools(pools []*backendPool, host, path string) (*backendConn, string, routeAuthConfig, bool) {
+func matchBackendPools(pools []*backendPool, host, path string, reserve bool) (*backendConn, string, routeAuthConfig, bool) {
 	for _, pool := range pools {
 		route := pool.route
-		if len(pool.conns) == 0 || !matchesRegisteredRoute(path, route.path) {
+		if (len(pool.conns) == 0 && !pool.managed) || !matchesRegisteredRoute(path, route.path) {
 			continue
 		}
 		domainMatches := route.domainPattern != nil && route.domainPattern.MatchString(host)
@@ -1982,41 +2162,56 @@ func matchBackendPools(pools []*backendPool, host, path string) (*backendConn, s
 		if !domainMatches {
 			continue
 		}
-		auth := routeAuthConfig{username: route.username, password: route.password, metrics: route.metrics}
-		if conn := selectBackendConnection(pool); conn != nil {
+		auth := routeAuthConfig{username: route.username, password: route.password, metrics: route.metrics, methods: route.methods}
+		if conn := selectBackendForRequest(pool, reserve); conn != nil {
 			return conn, route.path, auth, true
+		}
+		if pool.managed {
+			return nil, route.path, auth, true
 		}
 	}
 	return nil, "", routeAuthConfig{}, false
 }
 
 func selectBackendConnection(pool *backendPool) *backendConn {
+	now := time.Now()
 	count := len(pool.conns)
 	if count == 0 {
 		return nil
 	}
 	if config.LoadBalancingStrategy == loadBalancingFirst {
 		for _, conn := range pool.conns {
-			if !conn.failed.Load() {
+			if conn.selectable(now) {
 				return conn
 			}
 		}
 		return nil
 	}
 	start := atomic.AddUint64(&pool.next, 1) - 1
-	if config.LoadBalancingStrategy == loadBalancingLeast {
+	if config.LoadBalancingStrategy == loadBalancingWeighted {
+		return selectWeightedBackend(pool, now)
+	}
+	if config.LoadBalancingStrategy == loadBalancingLeast || config.LoadBalancingStrategy == loadBalancingWeightedLeast {
 		var selected *backendConn
 		var selectedInflight int64
 		for offset := 0; offset < count; offset++ {
 			conn := pool.conns[int((start+uint64(offset))%uint64(count))]
-			if conn.failed.Load() {
+			if !conn.selectable(now) {
 				continue
 			}
 			inflight := conn.inflight.Load()
 			if inflight == 0 {
 				return conn
 			}
-			if selected == nil || inflight < selectedInflight {
+			better := selected == nil
+			if selected != nil {
+				if config.LoadBalancingStrategy == loadBalancingWeightedLeast {
+					better = float64(inflight)/float64(conn.balancingWeight()) < float64(selectedInflight)/float64(selected.balancingWeight())
+				} else {
+					better = inflight < selectedInflight
+				}
+			}
+			if better {
 				selected = conn
 				selectedInflight = inflight
 			}
@@ -2025,7 +2220,7 @@ func selectBackendConnection(pool *backendPool) *backendConn {
 	}
 	for offset := 0; offset < count; offset++ {
 		conn := pool.conns[int((start+uint64(offset))%uint64(count))]
-		if !conn.failed.Load() {
+		if conn.selectable(now) {
 			return conn
 		}
 	}
@@ -2157,56 +2352,32 @@ func protoHeaderValue(headers map[string]string, values []*pb.HTTPHeader, key st
 }
 
 func streamType(headers map[string]string) string {
-	switch strings.ToLower(strings.TrimSpace(headerValue(headers, pb.StreamTypeHeader))) {
-	case pb.StreamTypeSSE:
-		return pb.StreamTypeSSE
-	case pb.StreamTypeNDJSON:
-		return pb.StreamTypeNDJSON
-	case pb.StreamTypeText:
-		return pb.StreamTypeText
-	default:
-		return pb.StreamTypeChunked
-	}
+	return pb.NormalizeStreamType(headerValue(headers, pb.StreamTypeHeader))
 }
 
 func streamTypeFromResponse(resp *pb.HTTPResponse) string {
-	switch strings.ToLower(strings.TrimSpace(protoHeaderValue(resp.Headers, resp.HeaderValues, pb.StreamTypeHeader))) {
-	case pb.StreamTypeSSE:
-		return pb.StreamTypeSSE
-	case pb.StreamTypeNDJSON:
-		return pb.StreamTypeNDJSON
-	case pb.StreamTypeText:
-		return pb.StreamTypeText
-	default:
-		return pb.StreamTypeChunked
-	}
+	return pb.NormalizeStreamType(protoHeaderValue(resp.Headers, resp.HeaderValues, pb.StreamTypeHeader))
 }
 
 func applyStreamDefaults(headers map[string]string, typ string) {
 	deleteHeader(headers, "Content-Length")
-	switch typ {
-	case pb.StreamTypeSSE:
-		setHeaderDefault(headers, "Content-Type", "text/event-stream")
+	if contentType := pb.StreamContentType(typ); contentType != "" {
+		setHeaderDefault(headers, "Content-Type", contentType)
+	}
+	if pb.NormalizeStreamType(typ) == pb.StreamTypeSSE {
 		setHeaderDefault(headers, "Cache-Control", "no-cache")
 		setHeaderDefault(headers, "X-Accel-Buffering", "no")
-	case pb.StreamTypeNDJSON:
-		setHeaderDefault(headers, "Content-Type", "application/x-ndjson")
-	case pb.StreamTypeText:
-		setHeaderDefault(headers, "Content-Type", "text/plain; charset=utf-8")
 	}
 }
 
 func applyStreamDefaultsHTTP(headers http.Header, typ string) {
 	deleteHTTPHeader(headers, "Content-Length")
-	switch typ {
-	case pb.StreamTypeSSE:
-		setHTTPHeaderDefault(headers, "Content-Type", "text/event-stream")
+	if contentType := pb.StreamContentType(typ); contentType != "" {
+		setHTTPHeaderDefault(headers, "Content-Type", contentType)
+	}
+	if pb.NormalizeStreamType(typ) == pb.StreamTypeSSE {
 		setHTTPHeaderDefault(headers, "Cache-Control", "no-cache")
 		setHTTPHeaderDefault(headers, "X-Accel-Buffering", "no")
-	case pb.StreamTypeNDJSON:
-		setHTTPHeaderDefault(headers, "Content-Type", "application/x-ndjson")
-	case pb.StreamTypeText:
-		setHTTPHeaderDefault(headers, "Content-Type", "text/plain; charset=utf-8")
 	}
 }
 
@@ -2259,7 +2430,7 @@ func filterInternalHTTPHeaders(headers http.Header) http.Header {
 			strings.EqualFold(k, pb.StreamEndHeader) ||
 			strings.EqualFold(k, pb.StreamTypeHeader) ||
 			isHopByHopHeader(k) ||
-			connectionTokens[strings.ToLower(k)] {
+			(len(connectionTokens) > 0 && connectionTokens[strings.ToLower(k)]) {
 			continue
 		}
 		out[k] = append([]string(nil), values...)
@@ -2333,7 +2504,7 @@ func removeHopByHopHeaders(headers http.Header) http.Header {
 	out := make(http.Header, len(headers))
 	connectionTokens := hopByHopConnectionTokens(headers)
 	for k, values := range headers {
-		if isHopByHopHeader(k) || connectionTokens[strings.ToLower(k)] {
+		if isHopByHopHeader(k) || (len(connectionTokens) > 0 && connectionTokens[strings.ToLower(k)]) {
 			continue
 		}
 		out[k] = append([]string(nil), values...)
@@ -2355,19 +2526,14 @@ func hopByHopConnectionTokens(headers http.Header) map[string]bool {
 }
 
 func isHopByHopHeader(name string) bool {
-	switch strings.ToLower(name) {
-	case "connection",
-		"keep-alive",
-		"proxy-authenticate",
-		"proxy-authorization",
-		"te",
-		"trailer",
-		"transfer-encoding",
-		"upgrade":
-		return true
-	default:
-		return false
-	}
+	return strings.EqualFold(name, "Connection") ||
+		strings.EqualFold(name, "Keep-Alive") ||
+		strings.EqualFold(name, "Proxy-Authenticate") ||
+		strings.EqualFold(name, "Proxy-Authorization") ||
+		strings.EqualFold(name, "TE") ||
+		strings.EqualFold(name, "Trailer") ||
+		strings.EqualFold(name, "Transfer-Encoding") ||
+		strings.EqualFold(name, "Upgrade")
 }
 
 func appendHeaderValue(headers http.Header, key, value string) {
@@ -2423,6 +2589,10 @@ func quoteForwardedValue(value string) string {
 // --- Server Starters ---
 func startGRPCServer() {
 	var opts []grpc.ServerOption
+	// Match the SDK's ten-second keepalive, including idle publisher streams.
+	opts = append(opts, grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+		MinTime: 10 * time.Second, PermitWithoutStream: true,
+	}))
 
 	// Add keepalive parameters with more stable settings
 	opts = append(opts, grpc.KeepaliveParams(keepalive.ServerParameters{
@@ -2437,11 +2607,23 @@ func startGRPCServer() {
 		if config.GRPCTLSCert == "" || config.GRPCTLSKey == "" {
 			log.Fatal("grpc-tls enabled but cert or key not provided")
 		}
-		creds, err := credentials.NewServerTLSFromFile(config.GRPCTLSCert, config.GRPCTLSKey)
+		cert, err := tls.LoadX509KeyPair(config.GRPCTLSCert, config.GRPCTLSKey)
 		if err != nil {
 			log.Fatalf("Failed to load gRPC TLS credentials: %v", err)
 		}
-		opts = append(opts, grpc.Creds(creds))
+		tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+		if config.GRPCTLSClientCA != "" {
+			data, err := os.ReadFile(config.GRPCTLSClientCA)
+			if err != nil {
+				log.Fatalf("Failed to load client CA: %v", err)
+			}
+			tlsConfig.ClientCAs = x509.NewCertPool()
+			if !tlsConfig.ClientCAs.AppendCertsFromPEM(data) {
+				log.Fatal("No certificates in grpcTLSClientCA")
+			}
+			tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
+		}
+		opts = append(opts, grpc.Creds(credentials.NewTLS(tlsConfig)))
 	}
 	grpcServer := grpc.NewServer(opts...)
 	pb.RegisterHarpServiceServer(grpcServer, &harpService{})
@@ -2673,6 +2855,18 @@ func loadConfig(path string) {
 
 func validateConfig(config Config) error {
 	var errs []error
+	if err := validatePrivateTunnels(config); err != nil {
+		errs = append(errs, err)
+	}
+	if config.MaxServices < 0 {
+		errs = append(errs, errors.New("maxServices must not be negative"))
+	}
+	if config.GRPCTLSClientCA != "" && !config.EnableGRPCTLS {
+		errs = append(errs, errors.New("grpcTLSClientCA requires enableGRPCTLS"))
+	}
+	if _, err := readIdentityPolicy(config); err != nil {
+		errs = append(errs, fmt.Errorf("identity policy: %w", err))
+	}
 
 	if config.EnableGRPCTLS && (config.GRPCTLSCert == "" || config.GRPCTLSKey == "") {
 		errs = append(errs, errors.New("enableGRPCTLS requires grpcTLSCert and grpcTLSKey"))
@@ -2684,7 +2878,7 @@ func validateConfig(config Config) error {
 		errs = append(errs, errors.New("enableHTTP3 requires enableHTTPS"))
 	}
 	if normalizeLoadBalancingStrategy(config.LoadBalancingStrategy) == "" {
-		errs = append(errs, fmt.Errorf("invalid loadBalancingStrategy %q: use %q, %q, or %q", config.LoadBalancingStrategy, loadBalancingRoundRobin, loadBalancingFirst, loadBalancingLeast))
+		errs = append(errs, fmt.Errorf("invalid loadBalancingStrategy %q: use round_robin, first, least_connections, weighted_round_robin or weighted_least_connections", config.LoadBalancingStrategy))
 	}
 	if normalizeCompatibilityMode(config.CompatibilityMode) == "invalid" {
 		errs = append(errs, errors.New("invalid compatibilityMode: use empty/current or v1/legacy"))
@@ -2737,6 +2931,10 @@ func normalizeLoadBalancingStrategy(strategy string) string {
 		return loadBalancingFirst
 	case loadBalancingLeast, "least-connections", "leastconnections":
 		return loadBalancingLeast
+	case loadBalancingWeighted, "weighted-round-robin":
+		return loadBalancingWeighted
+	case loadBalancingWeightedLeast, "weighted-least-connections":
+		return loadBalancingWeightedLeast
 	default:
 		return ""
 	}
