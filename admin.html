@@ -6,86 +6,123 @@
 <title>HARP Admin</title>
 <style>
 :root {
-  --bg: #f4f1ea;
+  color-scheme: light;
   --ink: #18201c;
-  --muted: #69746e;
-  --line: #d9d3c6;
+  --muted: #59675f;
+  --line: #d9ded7;
   --panel: #fffdf8;
   --accent: #0d7c66;
-  --accent-2: #c46f28;
-  --warn: #a8342f;
+  --accent-dark: #08634f;
+  --good-bg: #e5f4eb;
+  --warn: #86500f;
+  --warn-bg: #fff2da;
+  --danger: #9c302a;
+  --danger-bg: #ffefeb;
 }
 * { box-sizing: border-box; }
-body {
-  margin: 0;
-  color: var(--ink);
-  background:
-    radial-gradient(circle at 20% 0%, rgba(13, 124, 102, .16), transparent 28rem),
-    linear-gradient(135deg, #f7f2e8 0%, #eef3ee 52%, #f6eee2 100%);
-  font: 15px/1.45 ui-sans-serif, "Avenir Next", "Segoe UI", sans-serif;
+[hidden] { display: none !important; }
+body { margin: 0; color: var(--ink); background: linear-gradient(135deg, #f7f2e8, #eef3ee 70%, #f4f1ea); font: 14px/1.5 ui-sans-serif, "Avenir Next", "Segoe UI", sans-serif; }
+main { width: min(1440px, calc(100% - 48px)); margin: 0 auto; padding: 32px 0 40px; }
+button, input, select { font: inherit; }
+button, input[type="checkbox"], label[for="auto-refresh"] { cursor: pointer; }
+button, input[type="search"], select { min-height: 44px; border: 1px solid var(--line); border-radius: 7px; }
+button { padding: 9px 15px; font-weight: 650; background: var(--panel); color: var(--ink); }
+button:hover:not(:disabled) { border-color: var(--accent); background: #f0f7f1; }
+button:disabled { cursor: default; color: #6b756f; background: #f3f4ef; }
+button[aria-disabled="true"] { cursor: progress; opacity: .65; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 24px; margin-bottom: 24px; }
+h1 { margin: 0; font-size: clamp(28px, 4vw, 38px); line-height: 1.15; letter-spacing: -.03em; }
+.subline { margin: 8px 0 0; color: var(--muted); }
+.header-controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: flex-end; }
+.status-pill, .badge { display: inline-flex; align-items: center; gap: 8px; border-radius: 999px; font-weight: 650; white-space: nowrap; }
+.status-pill { min-height: 36px; padding: 6px 12px; background: #e9ede7; color: var(--muted); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.status-pill[data-state="good"], .badge.good { color: var(--accent-dark); background: var(--good-bg); }
+.status-pill[data-state="warn"], .badge.warn { color: var(--warn); background: var(--warn-bg); }
+.status-pill[data-state="bad"], .badge.bad { color: var(--danger); background: var(--danger-bg); }
+.auto-refresh { display: inline-flex; min-height: 44px; gap: 8px; align-items: center; white-space: nowrap; }
+.auto-refresh input { width: 17px; height: 17px; margin: 0; accent-color: var(--accent); }
+#refresh { min-width: 112px; background: var(--accent); border-color: var(--accent); color: #fff; }
+#refresh:hover { background: var(--accent-dark); }
+.sync-line { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin: -8px 0 18px; color: var(--muted); font-size: 12px; }
+.notice { margin-bottom: 20px; padding: 14px 16px; border: 1px solid #e5c2a1; border-radius: 8px; background: var(--warn-bg); color: #6d430d; }
+.notice strong { display: block; }
+.notice p { margin: 4px 0 0; }
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 24px; }
+.panel { min-width: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); box-shadow: 0 3px 12px rgba(24,32,28,.035); }
+.metric { padding: 20px 22px; }
+.label { font-size: 12px; font-weight: 600; color: var(--muted); }
+.value { display: block; margin: 8px 0 6px; font-size: 34px; font-weight: 750; line-height: 1.15; letter-spacing: -.03em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.metric-note { color: var(--muted); font-size: 12px; }
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 20px; align-items: start; }
+.panel-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 18px 20px; }
+h2 { margin: 0; font-size: 16px; font-weight: 700; }
+.panel-note { margin: 0; color: var(--muted); font-size: 12px; }
+.tabs { display: flex; gap: 8px; padding: 0 16px; border-bottom: 1px solid var(--line); overflow-x: auto; }
+.tab { display: inline-flex; flex-shrink: 0; align-items: center; gap: 8px; border: 0; border-radius: 0; border-bottom: 3px solid transparent; padding: 10px 6px 12px; background: transparent; color: var(--muted); }
+.tab[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--accent-dark); }
+.tab:hover:not(:disabled) { background: transparent; border-bottom-color: var(--line); }
+.tab[aria-selected="true"]:hover { border-bottom-color: var(--accent); }
+.tab:focus-visible { outline-offset: -3px; }
+.tab-count { padding: 1px 7px; border-radius: 4px; background: #eef0ea; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; padding: 16px 20px; }
+.field { flex: 1 1 220px; }
+.field label { display: block; margin-bottom: 5px; color: var(--muted); font-size: 12px; font-weight: 600; }
+input[type="search"] { width: 100%; padding: 9px 12px; background: #fff; color: var(--ink); }
+input::placeholder { color: #6c7770; }
+.filter-field { flex: 0 1 170px; }
+select { width: 100%; padding: 9px 10px; background: #fff; color: var(--ink); }
+.table-scroll { max-height: min(560px, 65vh); overflow: auto; border-top: 1px solid var(--line); }
+table { width: 100%; min-width: 660px; border-collapse: collapse; }
+.connections-table { min-width: 740px; }
+.nodes-table { min-width: 480px; }
+th, td { padding: 13px 20px; text-align: left; border-bottom: 1px solid #e9ece5; vertical-align: top; }
+th { position: sticky; top: 0; z-index: 1; background: #f5f6f0; color: var(--muted); font-size: 11px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; }
+tbody tr:last-child td { border-bottom: 0; }
+tbody tr:hover { background: #f7f9f2; }
+.cell-title { display: block; max-width: 240px; font-weight: 650; overflow-wrap: anywhere; }
+.cell-note { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
+code { font: 12px/1.5 ui-monospace, "SF Mono", Consolas, monospace; overflow-wrap: anywhere; }
+.service-id { display: block; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.numeric { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.badge { padding: 3px 8px; font-size: 11px; background: #eef0ea; color: var(--muted); }
+.empty { padding: 42px 24px; text-align: center; color: var(--muted); }
+.empty strong { display: block; color: var(--ink); font-size: 14px; }
+.empty span { display: block; max-width: 390px; margin: 6px auto 0; font-size: 13px; }
+.pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 14px 20px; }
+.pagination p { margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.pagination-controls { display: flex; gap: 8px; }
+.sidebar { display: grid; gap: 20px; }
+.runtime { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; border-top: 1px solid var(--line); background: var(--line); border-radius: 0 0 10px 10px; overflow: hidden; }
+.runtime div { background: var(--panel); padding: 13px 18px; }
+.runtime strong { display: block; margin-bottom: 3px; font-size: 23px; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.runtime div:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.settings { margin: 0; padding: 0 20px 16px; }
+.settings div { padding: 11px 0; border-top: 1px solid var(--line); }
+.settings dt { margin-bottom: 4px; color: var(--muted); font-size: 12px; }
+.settings dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+footer { margin-top: 18px; color: var(--muted); font-size: 12px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+@media (max-width: 1100px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-main { width: min(1180px, calc(100vw - 32px)); margin: 0 auto; padding: 28px 0 42px; }
-header {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 18px;
-  align-items: end;
-  padding: 22px 0 26px;
-}
-h1 { margin: 0; font-size: clamp(36px, 7vw, 76px); line-height: .9; letter-spacing: 0; }
-.subline { margin-top: 12px; color: var(--muted); max-width: 720px; }
-.status-pill {
-  display: inline-flex;
-  gap: 8px;
-  align-items: center;
-  min-height: 34px;
-  padding: 7px 12px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: rgba(255,255,255,.72);
-  font-weight: 700;
-}
-.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 5px rgba(13,124,102,.12); }
-.grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 14px; }
-.panel {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: rgba(255,253,248,.86);
-  box-shadow: 0 18px 45px rgba(24,32,28,.08);
-  overflow: hidden;
-}
-.span-3 { grid-column: span 3; }
-.span-4 { grid-column: span 4; }
-.span-8 { grid-column: span 8; }
-.span-12 { grid-column: span 12; }
-.metric { padding: 18px; min-height: 124px; display: flex; flex-direction: column; justify-content: space-between; }
-.label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
-.value { font-size: 34px; font-weight: 800; letter-spacing: 0; margin-top: 14px; }
-.panel h2 { margin: 0; padding: 16px 18px; border-bottom: 1px solid var(--line); font-size: 16px; letter-spacing: 0; }
-table { width: 100%; border-collapse: collapse; }
-th, td { text-align: left; padding: 12px 18px; border-bottom: 1px solid var(--line); vertical-align: top; }
-th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
-tr:last-child td { border-bottom: 0; }
-code { font-family: "SF Mono", Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
-.runtime { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding: 18px; }
-.runtime div { border: 1px solid var(--line); border-radius: 8px; padding: 12px; background: #fffaf1; }
-.runtime strong { display: block; font-size: 22px; margin-bottom: 4px; }
-.toolbar { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; border-top: 1px solid var(--line); color: var(--muted); }
-button {
-  border: 1px solid #0b5f4f;
-  border-radius: 8px;
-  background: var(--accent);
-  color: white;
-  padding: 9px 13px;
-  font-weight: 800;
-  cursor: pointer;
-}
-.empty, .error { padding: 18px; color: var(--muted); }
-.error { color: var(--warn); }
-@media (max-width: 820px) {
-  header { grid-template-columns: 1fr; }
-  .span-3, .span-4, .span-8 { grid-column: span 12; }
-  .runtime { grid-template-columns: 1fr; }
+@media (max-width: 760px) {
+  main { width: calc(100% - 32px); padding-top: 24px; }
+  header { flex-direction: column; align-items: flex-start; gap: 16px; }
+  .header-controls { width: 100%; justify-content: flex-start; gap: 10px; }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .metric { padding: 16px; }
+  .value { font-size: 30px; }
+  .sidebar { grid-template-columns: minmax(0, 1fr); }
+  .panel-heading, .filters, .pagination { padding-left: 16px; padding-right: 16px; }
+  .panel-note { display: none; }
+  .tabs { gap: 12px; padding: 0 12px; }
+  .tab { gap: 5px; font-size: 13px; }
+  .filter-field { flex-basis: 100%; }
+  .auto-refresh { font-size: 12px; }
+  #refresh { margin-left: auto; min-width: 98px; padding-left: 12px; padding-right: 12px; }
 }
 </style>
 </head>
@@ -94,145 +131,358 @@ button {
   <header>
     <div>
       <h1>HARP Admin</h1>
-      <div class="subline">Live proxy state, backend routes, runtime pressure, and request counters.</div>
+      <p class="subline">Routes, connections, and proxy activity.</p>
     </div>
-    <div class="status-pill"><span class="dot"></span><span id="status">loading</span></div>
+    <div class="header-controls">
+      <div class="status-pill" id="connection-status" data-state="neutral" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="status">Connecting</span></div>
+      <label class="auto-refresh" for="auto-refresh"><input id="auto-refresh" type="checkbox" checked> Auto-refresh · 5s</label>
+      <button id="refresh" type="button">Refresh</button>
+    </div>
   </header>
+  <div class="sync-line"><span id="updated">Waiting for the first update</span><span id="uptime">Uptime —</span></div>
+  <div class="notice" id="error-notice" role="alert" hidden><strong id="error-heading">Unable to refresh</strong><p id="error-detail"></p></div>
 
-  <section class="grid" aria-live="polite">
-    <article class="panel metric span-3"><div class="label">Backends</div><div class="value" id="backends">0</div></article>
-    <article class="panel metric span-3"><div class="label">Requests</div><div class="value" id="requests">0</div></article>
-    <article class="panel metric span-3"><div class="label">Cache hits</div><div class="value" id="hits">0</div></article>
-    <article class="panel metric span-3"><div class="label">Errors</div><div class="value" id="errors">0</div></article>
-
-    <article class="panel span-8">
-      <h2>Routes</h2>
-      <table>
-        <thead><tr><th>Name</th><th>Domain</th><th>Path</th><th>Backends</th><th>Auth</th></tr></thead>
-        <tbody id="routes"><tr><td colspan="5" class="empty">No routes registered</td></tr></tbody>
-      </table>
-    </article>
-
-    <article class="panel span-4">
-      <h2>Runtime</h2>
-      <div class="runtime" id="runtime"></div>
-      <div class="toolbar"><span id="updated">Waiting for data</span><button id="refresh">Refresh</button></div>
-    </article>
-
-    <article class="panel span-12">
-      <h2>Connections</h2>
-      <table>
-        <thead><tr><th>Backend / Node</th><th>Authentication / Protocol</th><th>State / Lease</th><th>Inflight / Limit / Weight</th><th>Sent / Received</th></tr></thead>
-        <tbody id="connections"></tbody>
-      </table>
-      <h2>Node approvals</h2>
-      <table>
-        <thead><tr><th>Node</th><th>State</th><th>Tags</th></tr></thead>
-        <tbody id="nodes"></tbody>
-      </table>
-    </article>
-
-    <article class="panel span-12">
-      <h2>Configuration</h2>
-      <div class="runtime" id="config"></div>
-    </article>
+  <section class="metrics" aria-label="Proxy counters">
+    <article class="panel metric"><span class="label">Connected backends</span><strong class="value" id="backends">—</strong><span class="metric-note" id="backend-note">Waiting for data</span></article>
+    <article class="panel metric"><span class="label">Total requests</span><strong class="value" id="requests">—</strong><span class="metric-note" id="request-note">Since proxy startup</span></article>
+    <article class="panel metric"><span class="label">Cache hits</span><strong class="value" id="hits">—</strong><span class="metric-note" id="cache-note">Waiting for data</span></article>
+    <article class="panel metric"><span class="label">Backend errors</span><strong class="value" id="errors">—</strong><span class="metric-note">Forwarding and stream errors</span></article>
   </section>
+
+  <div class="workspace">
+    <section class="panel" aria-labelledby="inventory-heading">
+      <div class="panel-heading"><h2 id="inventory-heading">Inventory</h2><p class="panel-note">25 rows per page</p></div>
+      <div class="tabs" role="tablist" aria-label="Proxy inventory">
+        <button class="tab" id="routes-tab" type="button" role="tab" aria-selected="true" aria-controls="routes-panel" tabindex="0">Routes <span class="tab-count" id="routes-count">—</span></button>
+        <button class="tab" id="connections-tab" type="button" role="tab" aria-selected="false" aria-controls="connections-panel" tabindex="-1">Connections <span class="tab-count" id="connections-count">—</span></button>
+        <button class="tab" id="nodes-tab" type="button" role="tab" aria-selected="false" aria-controls="nodes-panel" tabindex="-1">Nodes <span class="tab-count" id="nodes-count">—</span></button>
+      </div>
+      <div class="filters">
+        <div class="field"><label id="search-label" for="search">Search routes</label><input id="search" type="search" placeholder="Name, domain, path, or service ID" autocomplete="off" spellcheck="false"></div>
+        <div class="field filter-field" id="route-filter-field"><label for="route-filter">Access & availability</label><select id="route-filter"><option value="all">All routes</option><option value="protected">Basic auth</option><option value="open">Open access</option><option value="offline">No backends</option></select></div>
+        <button id="reset-filters" type="button" hidden>Reset filters</button>
+      </div>
+      <div id="routes-panel" role="tabpanel" aria-labelledby="routes-tab">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Routes table; scroll horizontally on small screens">
+          <table><caption class="sr-only">Registered HTTP routes</caption><thead><tr><th scope="col">Name / Service</th><th scope="col">Domain</th><th scope="col">Path</th><th scope="col">Backends</th><th scope="col">Access</th></tr></thead><tbody id="routes"><tr><td colspan="5" class="empty">Loading proxy status…</td></tr></tbody></table>
+        </div>
+      </div>
+      <div id="connections-panel" role="tabpanel" aria-labelledby="connections-tab" hidden>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Connections table; scroll horizontally on small screens">
+          <table class="connections-table"><caption class="sr-only">Connected backend streams</caption><thead><tr><th scope="col">Backend / Node</th><th scope="col">Authentication</th><th scope="col">State / Lease</th><th scope="col">Load</th><th scope="col">Traffic</th></tr></thead><tbody id="connections"></tbody></table>
+        </div>
+      </div>
+      <div id="nodes-panel" role="tabpanel" aria-labelledby="nodes-tab" hidden>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Node approvals table; scroll horizontally on small screens">
+          <table class="nodes-table"><caption class="sr-only">Configured node identities</caption><thead><tr><th scope="col">Node</th><th scope="col">Approval</th><th scope="col">Tags</th><th scope="col">Expires</th></tr></thead><tbody id="nodes"></tbody></table>
+        </div>
+      </div>
+      <div class="pagination"><p id="page-info">Waiting for data</p><nav class="pagination-controls" aria-label="Inventory pages"><button id="previous" type="button" disabled>Previous</button><button id="next" type="button" disabled>Next</button></nav></div>
+    </section>
+
+    <aside class="sidebar" aria-label="Runtime and configuration">
+      <section class="panel" aria-labelledby="runtime-heading"><div class="panel-heading"><h2 id="runtime-heading">Runtime</h2></div><div class="runtime" id="runtime"></div></section>
+      <section class="panel" aria-labelledby="config-heading"><div class="panel-heading"><h2 id="config-heading">Configuration</h2></div><dl class="settings" id="config"></dl></section>
+    </aside>
+  </div>
+  <footer>Request, cache-hit, and error totals are since startup. Tables show the last successful update.</footer>
 </main>
 <script>
 const api = "__ADMIN_API__";
 const $ = (id) => document.getElementById(id);
-const fmt = (v) => Number(v || 0).toLocaleString();
+const numberFormat = new Intl.NumberFormat();
+const compactFormat = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+const byteFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+const views = ["routes", "connections", "nodes"];
+const pageSize = 25;
+const state = { data: null, view: "routes", query: "", queries: { routes: "", connections: "", nodes: "" }, filter: "all", pages: { routes: 1, connections: 1, nodes: 1 }, pending: false, updated: null, error: "", failures: 0 };
+const rendered = new Map();
+const searchIndexes = { routes: new WeakMap(), connections: new WeakMap(), nodes: new WeakMap() };
+const rowFields = {
+  routes: [["string", ["id", "name", "domain", "path"]], ["number", ["backends"]], ["boolean", ["protected"]], ["strings", ["methods"]]],
+  connections: [["string", ["id", "name", "nodeId", "authentication", "leaseExpiresAt"]], ["number", ["protocolVersion", "inflight", "maxInflight", "weight", "bytesSent", "bytesReceived"]], ["boolean", ["ready", "draining", "selectable"]]],
+  nodes: [["string", ["id", "state", "expiresAt"]], ["strings", ["tags"]]]
+};
+let pollTimer;
 
-function metricKey(data, suffix) {
-  const metrics = data.runtimeScheduler || {};
-  return metrics[suffix] || 0;
+function validFields(record, fields) {
+  if (!record || typeof record !== "object" || Array.isArray(record)) return false;
+  for (const [type, names] of fields) {
+    for (const name of names) {
+      const value = record[name];
+      if (value == null) continue;
+      if (type === "strings") {
+        if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) return false;
+      } else if (typeof value !== type || (type === "number" && !Number.isFinite(value))) return false;
+    }
+  }
+  return true;
 }
 
-function render(data) {
-  $("connections").innerHTML = (data.connections || []).map(c =>
-    "<tr><td>" + escapeHTML(c.nodeId || c.name || c.id) + "</td><td>" + escapeHTML(c.authentication) + " / " + (c.protocolVersion ? "v" + fmt(c.protocolVersion) : "legacy") +
-    "</td><td>" + (c.draining ? "Draining" : c.ready === false ? "Not ready" : c.selectable === false ? "Unavailable" : "Ready") +
-    (c.leaseExpiresAt ? "<br>" + escapeHTML(new Date(c.leaseExpiresAt).toLocaleTimeString()) : "") +
-    "</td><td>" + fmt(c.inflight) + " / " + (c.maxInflight ? fmt(c.maxInflight) : "∞") + " / " + fmt(c.weight || 1) +
-    "</td><td>" + fmt(c.bytesSent) + " / " + fmt(c.bytesReceived) + " B</td></tr>"
-  ).join("") || '<tr><td colspan="5" class="empty">No connections</td></tr>';
-  $("nodes").innerHTML = (data.nodes || []).map(n =>
-    "<tr><td>" + escapeHTML(n.id) + "</td><td>" + escapeHTML(n.state) + "</td><td>" + escapeHTML((n.tags || []).join(", ")) + "</td></tr>"
-  ).join("") || '<tr><td colspan="3" class="empty">No public-key identities configured</td></tr>';
-  $("status").textContent = data.status || "unknown";
-  $("backends").textContent = fmt(data.counters && data.counters.activeConnections);
-  $("requests").textContent = fmt(data.counters && data.counters.requestsTotal);
-  $("hits").textContent = fmt(data.counters && data.counters.cacheHits);
-  $("errors").textContent = fmt(data.counters && data.counters.backendErrors);
+function normalizeStatus(data) {
+  const invalid = () => { throw new Error("The proxy returned an invalid status response."); };
+  if (!data || typeof data !== "object" || Array.isArray(data) || typeof data.status !== "string" || !data.status.trim()) invalid();
+  if (!validFields(data.counters, [["number", ["activeConnections", "requestsTotal", "cacheHits", "backendErrors", "inflightRequests", "cacheSize", "activeWebSockets", "activeStreams"]]])) invalid();
+  if (!validFields(data, [["number", ["uptime"]]])) invalid();
+  if (data.proxy != null && !validFields(data.proxy, [["string", ["loadBalancingStrategy", "cacheType"]], ["boolean", ["cacheEnabled"]]])) invalid();
+  if (data.admin != null && !validFields(data.admin, [["boolean", ["authRequired", "networkRestricted"]]])) invalid();
+  if (data.runtimeScheduler != null && (!validFields(data.runtimeScheduler, []) || Object.values(data.runtimeScheduler).some((value) => typeof value !== "number" || !Number.isFinite(value)))) invalid();
+  const snapshot = { ...data };
+  for (const view of views) {
+    const rows = data[view];
+    if (view !== "routes" && rows == null) { snapshot[view] = []; continue; }
+    if (!Array.isArray(rows) || !rows.every((row) => validFields(row, rowFields[view]))) invalid();
+    snapshot[view] = rows;
+  }
+  return snapshot;
+}
 
-  const routes = data.routes || [];
-  $("routes").innerHTML = routes.length ? routes.map((route) =>
-    "<tr>" +
-    "<td>" + escapeHTML(route.name || "unnamed") + "</td>" +
-    "<td><code>" + escapeHTML(route.domain || "") + "</code></td>" +
-    "<td><code>" + escapeHTML(route.path || "") + "</code></td>" +
-    "<td>" + fmt(route.backends) + "</td>" +
-    "<td>" + (route.protected ? "Basic" : "Open") + "</td>" +
-    "</tr>"
-  ).join("") : "<tr><td colspan=\"5\" class=\"empty\">No routes registered</td></tr>";
+function fmt(value) {
+  return value != null && Number.isFinite(Number(value)) ? numberFormat.format(Number(value)) : "—";
+}
 
-  const counters = data.counters || {};
-  const runtime = [
-    ["Inflight", counters.inflightRequests],
-    ["WebSockets", counters.activeWebSockets],
-    ["Streams", counters.activeStreams],
-    ["Goroutines", metricKey(data, "/sched/goroutines:goroutines")],
-    ["Runnable", metricKey(data, "/sched/goroutines/runnable:goroutines")],
-    ["Waiting", metricKey(data, "/sched/goroutines/waiting:goroutines")],
-    ["Threads", metricKey(data, "/sched/threads/total:threads")]
-  ];
-  $("runtime").innerHTML = runtime.map(([label, value]) =>
-    "<div><strong>" + fmt(value) + "</strong><span class=\"label\">" + label + "</span></div>"
-  ).join("");
-  const proxy = data.proxy || {};
-  const admin = data.admin || {};
-  const configItems = [
-    ["Load balancing", proxy.loadBalancingStrategy || "round_robin"],
-    ["Cache", proxy.cacheEnabled ? (proxy.cacheType || "enabled") : "disabled"],
-    ["Admin auth", admin.authRequired ? "required" : "disabled"],
-    ["Admin network", admin.networkRestricted ? "restricted" : "open"]
-  ];
-  $("config").innerHTML = configItems.map(([label, value]) =>
-    "<div><strong>" + escapeHTML(value) + "</strong><span class=\"label\">" + label + "</span></div>"
-  ).join("");
-  $("updated").textContent = "Updated " + new Date().toLocaleTimeString();
+function bytes(value) {
+  if (value == null || !Number.isFinite(Number(value)) || Number(value) < 0) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let size = Number(value), unit = 0;
+  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
+  return byteFormat.format(size) + " " + units[unit];
+}
+
+function uptime(value) {
+  if (value == null || !Number.isFinite(Number(value)) || Number(value) < 0) return "—";
+  const seconds = Math.floor(Number(value));
+  if (seconds < 60) return fmt(seconds) + "s";
+  const minutes = Math.floor(seconds / 60), hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
+  if (days) return fmt(days) + "d " + fmt(hours % 24) + "h";
+  return hours ? fmt(hours) + "h " + fmt(minutes % 60) + "m" : fmt(minutes) + "m";
 }
 
 function escapeHTML(value) {
-  return String(value).replace(/[&<>"']/g, (char) => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#39;"
-  }[char]));
+  return String(value == null ? "" : value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+}
+
+function text(id, value) {
+  if ($(id).textContent !== value) $(id).textContent = value;
+}
+
+function html(id, value) {
+  if (rendered.get(id) !== value) { $(id).innerHTML = value; rendered.set(id, value); }
+}
+
+function counter(id, value) {
+  text(id, value != null && Number.isFinite(Number(value)) && Math.abs(Number(value)) >= 100000 ? compactFormat.format(Number(value)) : fmt(value));
+  $(id).title = fmt(value);
+}
+
+function badge(label, tone = "") {
+  return '<span class="badge ' + tone + '">' + escapeHTML(label) + '</span>';
+}
+
+function dateLabel(value, fallback = "—") {
+  if (!value || value === "0001-01-01T00:00:00Z") return fallback;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toLocaleString() : "—";
+}
+
+function connectionState(connection) {
+  if (connection.draining) return ["Draining", "warn"];
+  if (connection.ready === false) return ["Not ready", "warn"];
+  if (connection.selectable === false) return ["Unavailable", "bad"];
+  return ["Ready", "good"];
+}
+
+function routeRow(route) {
+  return '<tr><td><span class="cell-title">' + escapeHTML(route.name || "Unnamed route") + '</span>' +
+    (route.id ? '<code class="cell-note service-id" title="' + escapeHTML(route.id) + '">' + escapeHTML(route.id) + '</code>' : '') +
+    '</td><td><code>' + escapeHTML(route.domain || "") + '</code></td><td><code>' + escapeHTML(route.path || "/") + '</code></td><td class="numeric">' +
+    (route.backends === 0 ? badge("0 · Offline", "bad") : fmt(route.backends)) + '</td><td>' + badge(route.protected ? "Basic auth" : "Open", route.protected ? "good" : "") +
+    '<span class="cell-note">' + escapeHTML(Array.isArray(route.methods) && route.methods.length ? route.methods.join(", ") : "All methods") + '</span></td></tr>';
+}
+
+function connectionRow(connection) {
+  const [label, tone] = connectionState(connection);
+  const authentication = connection.authentication === "ed25519" ? "Ed25519" : connection.authentication === "shared-key" ? "Shared key" : connection.authentication || "Unknown";
+  return '<tr><td><span class="cell-title">' + escapeHTML(connection.nodeId || connection.name || connection.id) + '</span>' +
+    (connection.nodeId && connection.name ? '<span class="cell-note">' + escapeHTML(connection.name) + '</span>' : '') +
+    '</td><td>' + escapeHTML(authentication) + '<span class="cell-note">' + escapeHTML(connection.protocolVersion ? "Protocol v" + fmt(connection.protocolVersion) : "Legacy protocol") + '</span></td><td>' + badge(label, tone) +
+    (connection.leaseExpiresAt ? '<span class="cell-note" title="' + escapeHTML(dateLabel(connection.leaseExpiresAt)) + '">Lease until ' + escapeHTML(new Date(connection.leaseExpiresAt).toLocaleTimeString()) + '</span>' : '') +
+    '</td><td class="numeric">' + fmt(connection.inflight) + ' / ' + (connection.maxInflight ? fmt(connection.maxInflight) : "Unlimited") + '<span class="cell-note">Weight ' + fmt(connection.weight || 1) + '</span></td><td class="numeric">' +
+    escapeHTML(bytes(connection.bytesSent)) + ' sent<span class="cell-note">' + escapeHTML(bytes(connection.bytesReceived)) + ' received</span></td></tr>';
+}
+
+function nodeRow(node) {
+  const approval = String(node.state || "approved");
+  const tone = approval === "approved" ? "good" : approval === "pending" ? "warn" : approval === "revoked" || approval === "expired" ? "bad" : "";
+  return '<tr><td><span class="cell-title">' + escapeHTML(node.id) + '</span></td><td>' + badge(approval.charAt(0).toUpperCase() + approval.slice(1), tone) + '</td><td>' +
+    escapeHTML(Array.isArray(node.tags) && node.tags.length ? node.tags.join(", ") : "No tags") + '</td><td>' + escapeHTML(dateLabel(node.expiresAt, "No expiry")) + '</td></tr>';
+}
+
+function searchText(view, row) {
+  const cache = searchIndexes[view];
+  if (!cache.has(row)) {
+    const fields = view === "routes" ? [row.name, row.domain, (row.domain || "").replace(/\\\./g, "."), row.path, row.id] : view === "connections" ? [row.name, row.nodeId, row.id, row.authentication, row.authentication === "shared-key" ? "Shared key" : "", connectionState(row)[0]] : [row.id, row.state || "approved", ...(row.tags || [])];
+    cache.set(row, fields.map((value) => String(value || "").toLowerCase()).join("\n"));
+  }
+  return cache.get(row);
+}
+
+function inventoryRows(data = state.data) {
+  if (!data) return [];
+  const query = state.query.trim().toLowerCase();
+  if (!query && (state.view !== "routes" || state.filter === "all")) return data[state.view];
+  return data[state.view].filter((row) => {
+    if (state.view === "routes") {
+      if (state.filter === "protected" && !row.protected) return false;
+      if (state.filter === "open" && row.protected) return false;
+      if (state.filter === "offline" && row.backends !== 0) return false;
+    }
+    return !query || searchText(state.view, row).includes(query);
+  });
+}
+
+function renderInventory(data = state.data) {
+  const rows = inventoryRows(data);
+  const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
+  const page = state.pages[state.view] = Math.min(state.pages[state.view], pageCount);
+  const start = (page - 1) * pageSize;
+  const columns = state.view === "nodes" ? 4 : 5;
+  const filtered = state.query.trim() || (state.view === "routes" && state.filter !== "all");
+  let content;
+  if (!data) {
+    content = '<tr><td colspan="' + columns + '" class="empty"><strong>Status not loaded</strong><span>Use Refresh to connect to the proxy.</span></td></tr>';
+  } else if (!rows.length) {
+    const title = filtered ? "No matching " + state.view : state.view === "routes" ? "No routes registered" : state.view === "connections" ? "No connected backends" : "No node identities configured";
+    const hint = filtered ? "Change your search or reset the filters." : state.view === "nodes" ? "Node approvals appear when an identity policy is configured." : "Registered backends and their routes will appear here.";
+    content = '<tr><td colspan="' + columns + '" class="empty"><strong>' + title + '</strong><span>' + hint + '</span></td></tr>';
+  } else {
+    const renderer = state.view === "routes" ? routeRow : state.view === "connections" ? connectionRow : nodeRow;
+    content = rows.slice(start, start + pageSize).map(renderer).join("");
+  }
+  html(state.view, content);
+  const total = data ? data[state.view].length : 0;
+  text("page-info", !data ? "Waiting for data" : !rows.length ? "0 " + state.view : fmt(start + 1) + "–" + fmt(Math.min(start + pageSize, rows.length)) + " of " + fmt(rows.length) + " " + state.view + (filtered ? " · " + fmt(total) + " total" : ""));
+  $("previous").disabled = page <= 1;
+  $("next").disabled = page >= pageCount;
+  $("reset-filters").hidden = !filtered;
+}
+
+function render(data) {
+  const counters = data.counters || {}, proxy = data.proxy || {}, admin = data.admin || {}, scheduler = data.runtimeScheduler || {};
+  counter("backends", counters.activeConnections);
+  counter("requests", counters.requestsTotal);
+  counter("hits", counters.cacheHits);
+  counter("errors", counters.backendErrors);
+  text("backend-note", fmt(data.routes.length) + " registered routes");
+  text("request-note", fmt(counters.inflightRequests) + " currently in flight");
+  text("cache-note", proxy.cacheEnabled ? fmt(counters.cacheSize) + " cached entries" : "Cache disabled");
+  text("uptime", "Uptime " + uptime(data.uptime));
+  for (const view of views) text(view + "-count", fmt(data[view].length));
+  const runtime = [["Inflight", counters.inflightRequests], ["WebSockets", counters.activeWebSockets], ["Streams", counters.activeStreams], ["Goroutines", scheduler["/sched/goroutines:goroutines"]], ["Runnable", scheduler["/sched/goroutines/runnable:goroutines"]], ["Waiting", scheduler["/sched/goroutines/waiting:goroutines"]], ["Threads", scheduler["/sched/threads/total:threads"]]];
+  html("runtime", runtime.map(([label, value]) => '<div><strong>' + fmt(value) + '</strong><span class="label">' + label + '</span></div>').join(""));
+  const strategies = { round_robin: "Round robin", first: "First available", least_connections: "Least connections", weighted_round_robin: "Weighted round robin", weighted_least_connections: "Weighted least connections" };
+  const strategy = Object.hasOwn(strategies, proxy.loadBalancingStrategy) ? strategies[proxy.loadBalancingStrategy] : proxy.loadBalancingStrategy || "Round robin";
+  const config = [["Load balancing", strategy], ["Cache", proxy.cacheEnabled ? proxy.cacheType || "Enabled" : "Disabled"], ["Admin authentication", admin.authRequired ? "Required" : "Disabled"], ["Admin network", admin.networkRestricted ? "Restricted" : "Unrestricted"]];
+  html("config", config.map(([label, value]) => '<div><dt>' + label + '</dt><dd>' + escapeHTML(value) + '</dd></div>').join(""));
+  renderInventory(data);
+}
+
+function selectView(view, focus = false) {
+  if (state.view === view) { if (focus) $(view + "-tab").focus(); return; }
+  state.queries[state.view] = state.query;
+  state.view = view;
+  state.query = state.queries[view];
+  $("search").value = state.query;
+  for (const item of views) {
+    const selected = item === view;
+    $(item + "-tab").setAttribute("aria-selected", String(selected));
+    $(item + "-tab").tabIndex = selected ? 0 : -1;
+    $(item + "-panel").hidden = !selected;
+  }
+  text("search-label", "Search " + view);
+  $("search").placeholder = view === "routes" ? "Name, domain, path, or service ID" : view === "connections" ? "Backend name, node, or connection ID" : "Node ID, approval, or tag";
+  $("route-filter-field").hidden = view !== "routes";
+  if (focus) $(view + "-tab").focus();
+  renderInventory();
+}
+
+function updateStatus() {
+  const connected = !!state.updated;
+  const tone = state.error ? "bad" : !connected ? "neutral" : !$("auto-refresh").checked ? "neutral" : state.data.status === "healthy" ? "good" : "warn";
+  const label = state.error ? (connected ? "Stale data" : "Unavailable") : !connected ? "Connecting" : !$("auto-refresh").checked ? "Paused" : state.data.status === "healthy" ? "Connected" : state.data.status;
+  $("connection-status").setAttribute("data-state", tone);
+  text("status", label);
+  $("refresh").setAttribute("aria-disabled", String(state.pending));
+  text("refresh", state.pending ? "Refreshing…" : state.error ? "Retry" : "Refresh");
+  $("error-notice").hidden = !state.error;
+  if (state.error) {
+    text("error-heading", connected ? "Updates interrupted" : "Unable to load proxy status");
+    const retry = state.pending ? " Reconnecting…" : $("auto-refresh").checked && !document.hidden ? " Automatic retry in " + fmt(retryDelay() / 1000) + "s." : "";
+    text("error-detail", state.error + (connected ? " Showing the last successful update from " + state.updated.toLocaleTimeString() + "." : " Use Retry to reconnect.") + retry);
+  }
+  if (connected) text("updated", "Last updated " + state.updated.toLocaleTimeString());
+}
+
+function retryDelay() {
+  return Math.min(60000, 5000 * 2 ** Math.min(state.failures, 4));
+}
+
+function schedule() {
+  clearTimeout(pollTimer);
+  if ($("auto-refresh").checked && !document.hidden) pollTimer = setTimeout(load, retryDelay());
 }
 
 async function load() {
-  if (load.pending) return;
-  load.pending = true;
+  if (state.pending) return;
+  clearTimeout(pollTimer);
+  state.pending = true;
+  updateStatus();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
   try {
-    const res = await fetch(api, { cache: "no-store" });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    render(await res.json());
-  } catch (err) {
-    $("status").textContent = "error";
-    $("routes").innerHTML = "<tr><td colspan=\"5\" class=\"error\">" + escapeHTML(err.message) + "</td></tr>";
+    const response = await fetch(api, { cache: "no-store", credentials: "same-origin", signal: controller.signal });
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        $("auto-refresh").checked = false;
+        throw new Error(response.status === 401 ? "Admin access was denied. Reload the page to sign in again." : "Admin access was denied. Check your credentials and allowed networks.");
+      }
+      throw new Error("The proxy returned HTTP " + response.status + ".");
+    }
+    const data = normalizeStatus(await response.json());
+    render(data);
+    state.data = data;
+    state.updated = new Date();
+    state.error = "";
+    state.failures = 0;
+  } catch (error) {
+    state.failures++;
+    state.error = error.name === "AbortError" ? "The proxy did not respond within 10 seconds." : error instanceof TypeError ? "Unable to reach the proxy. Check its connection and try again." : error.message;
+    if (!state.data) renderInventory();
   } finally {
-    load.pending = false;
+    clearTimeout(timeout);
+    state.pending = false;
+    updateStatus();
+    schedule();
   }
 }
 
+for (const view of views) {
+  $(view + "-tab").addEventListener("click", () => selectView(view));
+  $(view + "-tab").addEventListener("keydown", (event) => {
+    const index = views.indexOf(view);
+    const next = event.key === "ArrowRight" ? views[(index + 1) % views.length] : event.key === "ArrowLeft" ? views[(index + views.length - 1) % views.length] : event.key === "Home" ? views[0] : event.key === "End" ? views[views.length - 1] : null;
+    if (next) { event.preventDefault(); selectView(next, true); }
+  });
+}
+$("search").addEventListener("input", () => { state.query = $("search").value; state.pages[state.view] = 1; renderInventory(); });
+$("route-filter").addEventListener("change", () => { state.filter = $("route-filter").value; state.pages.routes = 1; renderInventory(); });
+$("reset-filters").addEventListener("click", () => { state.query = ""; $("search").value = ""; if (state.view === "routes") { state.filter = "all"; $("route-filter").value = "all"; } state.pages[state.view] = 1; renderInventory(); $("search").focus(); });
+$("previous").addEventListener("click", () => { if (state.pages[state.view] > 1) { state.pages[state.view]--; renderInventory(); } });
+$("next").addEventListener("click", () => { state.pages[state.view]++; renderInventory(); });
 $("refresh").addEventListener("click", load);
+$("auto-refresh").addEventListener("change", () => { updateStatus(); clearTimeout(pollTimer); if ($("auto-refresh").checked && !document.hidden) load(); });
+document.addEventListener("visibilitychange", () => { clearTimeout(pollTimer); updateStatus(); if (!document.hidden && $("auto-refresh").checked) load(); });
 load();
-setInterval(() => {
-  if (!document.hidden) load();
-}, 5000);
 </script>
 </body>
 </html>

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +19,8 @@ type leaseTestServer struct {
 	pb.UnimplementedHarpServiceServer
 	done           chan struct{}
 	ignoreRenewals bool
+	busy           bool
+	rejected       atomic.Bool
 }
 
 func (s *leaseTestServer) Proxy(stream pb.HarpService_ProxyServer) error {
@@ -41,10 +45,21 @@ func (s *leaseTestServer) Proxy(stream pb.HarpService_ProxyServer) error {
 	if err := stream.Send(&pb.ServerMessage{Payload: &pb.ServerMessage_RegistrationResult{RegistrationResult: result}}); err != nil {
 		return err
 	}
+	if s.busy {
+		for _, id := range []string{"blocked", "overload"} {
+			request := &pb.HTTPRequest{Method: "GET", Url: "/api", RequestId: id, Timestamp: time.Now().UnixNano()}
+			if err := stream.Send(&pb.ServerMessage{Payload: &pb.ServerMessage_HttpRequest{HttpRequest: request}}); err != nil {
+				return err
+			}
+		}
+	}
 	for n := 0; ; {
 		msg, err := stream.Recv()
 		if err != nil {
 			return err
+		}
+		if response := msg.GetHttpResponse(); response != nil && response.Status == http.StatusServiceUnavailable {
+			s.rejected.Store(true)
 		}
 		if renewal := msg.GetLeaseRenewal(); renewal != nil {
 			if s.ignoreRenewals {
@@ -68,7 +83,7 @@ func (s *leaseTestServer) Proxy(stream pb.HarpService_ProxyServer) error {
 }
 
 func TestSDKServiceLeaseRenewals(t *testing.T) {
-	for _, kind := range []string{"helper", "handler", "missing-ack"} {
+	for _, kind := range []string{"helper", "handler", "missing-ack", "helper-busy", "handler-busy"} {
 		t.Run(kind, func(t *testing.T) {
 			lis, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -76,7 +91,7 @@ func TestSDKServiceLeaseRenewals(t *testing.T) {
 			}
 			srv := grpc.NewServer(grpc.WaitForHandlers(true))
 			defer srv.Stop()
-			fixture := &leaseTestServer{done: make(chan struct{}), ignoreRenewals: kind == "missing-ack"}
+			fixture := &leaseTestServer{done: make(chan struct{}), ignoreRenewals: kind == "missing-ack", busy: strings.HasSuffix(kind, "-busy")}
 			pb.RegisterHarpServiceServer(srv, fixture)
 			go srv.Serve(lis)
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -87,13 +102,26 @@ func TestSDKServiceLeaseRenewals(t *testing.T) {
 			}
 			defer conn.Close()
 			options := &RegistrationOptions{LeaseSeconds: 3}
+			var workers *WorkerOptions
+			if fixture.busy {
+				workers = &WorkerOptions{Count: 1}
+			}
 			var serve func(context.Context, *grpc.ClientConn) (time.Duration, error)
-			if kind == "handler" {
-				backend := &BackendServer{Route: "/api", Registration: options, Handler: http.NotFoundHandler()}
+			if strings.HasPrefix(kind, "handler") {
+				handler := http.NotFoundHandler()
+				if fixture.busy {
+					handler = http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+				}
+				backend := &BackendServer{Route: "/api", Registration: options, Workers: workers, Handler: handler}
 				serve = backend.serveConnection
 			} else {
-				h := &RemoteHelper{Registration: options}
-				h.Register("/api", "api", func(*http.Request) (int, map[string]string, string) { return 200, nil, "ok" })
+				h := &RemoteHelper{Registration: options, Workers: workers}
+				h.Register("/api", "api", func(r *http.Request) (int, map[string]string, string) {
+					if fixture.busy {
+						<-r.Context().Done()
+					}
+					return http.StatusOK, nil, "ok"
+				})
 				serve = h.serveConnection
 			}
 			finished := make(chan error, 1)
@@ -110,6 +138,9 @@ func TestSDKServiceLeaseRenewals(t *testing.T) {
 			} else {
 				select {
 				case <-fixture.done:
+					if fixture.busy && !fixture.rejected.Load() {
+						t.Error("busy workers did not reject excess request")
+					}
 					cancel()
 					<-finished
 				case err := <-finished:

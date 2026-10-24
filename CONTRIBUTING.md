@@ -16,6 +16,10 @@ make build
 For changes to routing, balancing, shared state, or request concurrency, run
 `make test-race-all`. CI runs this target across all workspace modules.
 
+For Admin UI changes, run `node --test admin_ui_test.mjs` with Node.js 22 or
+later. These dependency-free tests exercise filtering, pagination, keyboard
+tabs, polling, error recovery, and escaping. Check layout in a browser separately.
+
 For Docker-related changes:
 
 ```bash

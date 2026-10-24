@@ -1598,7 +1598,7 @@ func removeBackendFromPool(key string, conn *backendConn) {
 	}
 	for i, existing := range pool.conns {
 		if existing == conn {
-			pool.conns = append(pool.conns[:i], pool.conns[i+1:]...)
+			pool.conns = slices.Delete(pool.conns, i, i+1)
 			pool.balancingMu.Lock()
 			delete(pool.weightedCurrent, conn)
 			pool.balancingMu.Unlock()
@@ -1934,6 +1934,8 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 	case resp := <-respCh:
 		isStream := responseHeaderEnabled(resp, pb.StreamHeader)
 		firstStatus := int(resp.Status)
+		// A saturated worker pool must not turn into a cached outage.
+		cacheStoreResponse = cacheStoreResponse && firstStatus != http.StatusServiceUnavailable
 		bodyAllowed := responseBodyAllowed(r.Method, firstStatus)
 		if !bodyAllowed {
 			isStream = false

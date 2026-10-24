@@ -29,6 +29,13 @@ jobs:
       - name: Format Check
         run: test -z "$(gofmt -l .)"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Admin UI behavior
+        run: node --test admin_ui_test.mjs
+
       - name: Vet
         run: make vet-all
 

@@ -138,6 +138,24 @@ func TestHTTPHandlerCacheMissPreservesWireHeaders(t *testing.T) {
 	}
 }
 
+func TestHTTPHandlerDoesNotCacheWorkerOverload(t *testing.T) {
+	req, conn := setupCachedRequest(t, http.MethodGet)
+	cacheStore.Clear()
+	stream := &cachePathBackendStream{response: &pb.HTTPResponse{Status: http.StatusServiceUnavailable, Body: "busy"}}
+	conn.stream = stream
+	first := httptest.NewRecorder()
+	httpHandler(first, req)
+	if first.Code != http.StatusServiceUnavailable || cacheStore.Size() != 0 {
+		t.Fatal("temporary overload was cached")
+	}
+	stream.response = &pb.HTTPResponse{Status: http.StatusOK, Body: "recovered"}
+	second := httptest.NewRecorder()
+	httpHandler(second, req)
+	if second.Code != http.StatusOK || second.Body.String() != "recovered" || metrics.CacheMisses.Value() != 2 {
+		t.Fatal("recovered backend was not queried after overload")
+	}
+}
+
 func TestBodylessResponseMetadata(t *testing.T) {
 	for _, tc := range []struct {
 		name, method, legacy, explicitLength, wantLength string

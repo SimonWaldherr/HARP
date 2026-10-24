@@ -21,6 +21,7 @@ import (
 
 // GatewayConfig is the top-level configuration for the gateway agent.
 type GatewayConfig struct {
+	Workers        *harpserver.WorkerOptions       `json:"workers"`
 	HealthCheckURL string                          `json:"healthCheckURL"`
 	Registration   *harpserver.RegistrationOptions `json:"registration"`
 	ProxyURLs      []string                        `json:"proxyURLs"`
@@ -108,6 +109,7 @@ func main() {
 	}
 
 	helper := &harpserver.BackendServer{
+		Workers:           cfg.Workers,
 		Registration:      cfg.Registration,
 		ProxyURLs:         cfg.ProxyURLs,
 		Identity:          cfg.Identity,

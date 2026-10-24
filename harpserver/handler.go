@@ -30,6 +30,7 @@ type RouteConfig struct {
 // For multi-route setups populate Routes instead of the single Route/Handler pair.
 // Set ReconnectInterval > 0 to enable automatic reconnection on stream failure.
 type BackendServer struct {
+	Workers      *WorkerOptions
 	Registration *RegistrationOptions
 	ProxyURLs    []string
 	Identity     *IdentityOptions
@@ -64,6 +65,9 @@ func (s *BackendServer) ListenAndServeHarp() error {
 // ListenAndServeHarpContext is the context-cancellable variant of
 // ListenAndServeHarp. One gRPC ClientConn is retained across stream reconnects.
 func (s *BackendServer) ListenAndServeHarpContext(ctx context.Context) error {
+	if _, _, err := s.Workers.limits(); err != nil {
+		return err
+	}
 	return serveWithFailover(ctx, s.ProxyURL, s.ProxyURLs, s.TLS, s.Identity, s.ReconnectInterval, s.ReconnectInterval > 0, s.serveConnection)
 }
 
@@ -78,6 +82,10 @@ func (s *BackendServer) connect() error {
 }
 
 func (s *BackendServer) serveConnection(ctx context.Context, conn *grpc.ClientConn) (time.Duration, error) {
+	workerCount, workerCapacity, err := s.Workers.limits()
+	if err != nil {
+		return 0, err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stopHandshake := func() {}
@@ -139,6 +147,10 @@ func (s *BackendServer) serveConnection(ctx context.Context, conn *grpc.ClientCo
 	defer lease.close()
 	wsTunnels := make(map[string]*webSocketTunnel)
 	var wsMu sync.RWMutex
+	workers := newRequestWorkers(ctx, workerCount, workerCapacity, func(req *pb.HTTPRequest) {
+		s.handleRequest(stream, req, routeMap, &sendMu, wsTunnels, &wsMu)
+	})
+	defer func() { cancel(); workers.close() }()
 
 	// Listen for forwarded HTTP requests.
 	for {
@@ -169,7 +181,11 @@ func (s *BackendServer) serveConnection(ctx context.Context, conn *grpc.ClientCo
 			continue
 		}
 		log.Printf("Backend %s received request for %s", s.Name, reqProto.Url)
-		go s.handleRequest(stream, reqProto, routeMap, &sendMu, wsTunnels, &wsMu)
+		if !workers.dispatch(reqProto) {
+			if err := rejectWorkerRequest(stream, reqProto, &sendMu); err != nil {
+				return time.Since(registeredAt), err
+			}
+		}
 	}
 }
 
@@ -216,8 +232,9 @@ func (s *BackendServer) handleRequest(
 		return
 	}
 
-	// Create a response recorder.
-	recorder := newResponseRecorder()
+	// Wire headers and bodies below are copied before the recorder is reused.
+	recorder := acquireResponseRecorder()
+	defer releaseResponseRecorder(recorder)
 	if route.Handler != nil {
 		route.Handler.ServeHTTP(recorder, req)
 	} else {

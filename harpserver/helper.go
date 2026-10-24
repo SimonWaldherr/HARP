@@ -52,6 +52,7 @@ type HelperRoute struct {
 // Auto-reconnect is built in: if the gRPC stream drops the helper will wait
 // a jittered exponential delay and then re-register all routes transparently.
 type RemoteHelper struct {
+	Workers      *WorkerOptions
 	Registration *RegistrationOptions
 	// ProxyURLs supplies optional fallback relays after ProxyURL.
 	ProxyURLs []string
@@ -107,6 +108,9 @@ func (h *RemoteHelper) ListenAndServe() error {
 // ListenAndServeContext is the context-cancellable variant of ListenAndServe.
 // It retains one gRPC ClientConn across stream reconnects.
 func (h *RemoteHelper) ListenAndServeContext(ctx context.Context) error {
+	if _, _, err := h.Workers.limits(); err != nil {
+		return err
+	}
 	interval := h.ReconnectInterval
 	if interval <= 0 {
 		interval = defaultReconnectInterval
@@ -127,6 +131,10 @@ func (h *RemoteHelper) connectOnce() error {
 }
 
 func (h *RemoteHelper) serveConnection(ctx context.Context, conn *grpc.ClientConn) (time.Duration, error) {
+	workerCount, workerCapacity, err := h.Workers.limits()
+	if err != nil {
+		return 0, err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Bound handshake time even against older or unavailable proxies.
@@ -173,6 +181,10 @@ func (h *RemoteHelper) serveConnection(ctx context.Context, conn *grpc.ClientCon
 	var sendMu sync.Mutex
 	lease := startLeaseSession(ctx, cancel, stream, &sendMu, result, h.Registration)
 	defer lease.close()
+	workers := newRequestWorkers(ctx, workerCount, workerCapacity, func(req *pb.HTTPRequest) {
+		h.handleRequest(stream, req, routeMap, &sendMu)
+	})
+	defer func() { cancel(); workers.close() }()
 
 	for {
 		msg, err := stream.Recv()
@@ -189,8 +201,11 @@ func (h *RemoteHelper) serveConnection(ctx context.Context, conn *grpc.ClientCon
 		if reqProto == nil {
 			continue
 		}
-		// Handle each request in its own goroutine to avoid head-of-line blocking.
-		go h.handleRequest(stream, reqProto, routeMap, &sendMu)
+		if !workers.dispatch(reqProto) {
+			if err := rejectWorkerRequest(stream, reqProto, &sendMu); err != nil {
+				return time.Since(registeredAt), err
+			}
+		}
 	}
 }
 

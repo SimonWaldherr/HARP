@@ -62,6 +62,7 @@ HARP allows your internal servers (or devices like Raspberry Pis) to securely ex
 - **HEAD-aware caching** — HEAD reuses cached GET metadata without transferring the response body
 - **Rate limiting** per client IP with automatic memory cleanup
 - **Request body size limits** with early rejection for known oversized POST/PUT/PATCH payloads
+- **Optional SDK worker pools** with bounded queues and HTTP 503 overload responses — see [Workers and response pools](docs/WORKERS_AND_POOLS.md)
 - **CORS support** with lightweight local OPTIONS preflight handling
 - **X-Request-ID tracing** — every proxied response includes a unique request ID header
 - **Round-robin load balancing** across multiple backends registered for the same route

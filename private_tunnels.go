@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -93,7 +94,7 @@ func (h *privateTunnelHub) remove(p *tunnelProvider) {
 	h.publishers--
 	for i, c := range s.pool.conns {
 		if c == p.load {
-			s.pool.conns = append(s.pool.conns[:i], s.pool.conns[i+1:]...)
+			s.pool.conns = slices.Delete(s.pool.conns, i, i+1)
 			break
 		}
 	}
