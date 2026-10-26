@@ -204,6 +204,22 @@ func BenchmarkHTTPHandlerCacheHit(b *testing.B) {
 	}
 }
 
+func BenchmarkHTTPHandlerCacheHitParallel(b *testing.B) {
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		b.Run(method, func(b *testing.B) {
+			req, _ := setupCachedRequest(b, method)
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(p *testing.PB) {
+				request := req.Clone(req.Context())
+				for p.Next() {
+					httpHandler(httptest.NewRecorder(), request)
+				}
+			})
+		})
+	}
+}
+
 func BenchmarkCachedLegacyHEAD(b *testing.B) {
 	resp := &pb.HTTPResponse{Status: http.StatusOK, Body: strings.Repeat("x", 1<<20)}
 	b.ReportAllocs()

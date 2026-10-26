@@ -50,24 +50,45 @@ func HeaderMapFromHTTP(h http.Header) map[string]string {
 
 // HTTPHeaderFromProto reconstructs a full http.Header from the new repeated
 // representation, falling back to the legacy map when needed.
+// The returned map and value slices are independent of both wire formats.
 func HTTPHeaderFromProto(legacy map[string]string, values []*HTTPHeader) http.Header {
-	out := make(http.Header)
 	if len(values) > 0 {
+		headerCount, valueCount := 0, 0
+		for _, header := range values {
+			if header != nil && header.Name != "" {
+				headerCount++
+				valueCount += len(header.Values)
+			}
+		}
+		out := make(http.Header, headerCount)
+		storage := make([]string, valueCount)
 		for _, header := range values {
 			if header == nil || header.Name == "" {
 				continue
 			}
-			for _, value := range header.Values {
-				out.Add(header.Name, value)
-			}
 			if len(header.Values) == 0 {
 				out[header.Name] = nil
+				continue
 			}
+			name := http.CanonicalHeaderKey(header.Name)
+			if previous := out[name]; len(previous) > 0 {
+				out[name] = append(previous, header.Values...)
+				continue
+			}
+			n := copy(storage, header.Values)
+			out[name] = storage[:n:n]
+			storage = storage[n:]
 		}
 		return out
 	}
+	// Each result owns its values; capped slices also isolate later appends.
+	out := make(http.Header, len(legacy))
+	storage := make([]string, len(legacy))
+	i := 0
 	for name, value := range legacy {
-		out.Set(name, value)
+		storage[i] = value
+		out[http.CanonicalHeaderKey(name)] = storage[i : i+1 : i+1]
+		i++
 	}
 	return out
 }

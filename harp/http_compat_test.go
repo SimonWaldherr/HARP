@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"reflect"
 	"testing"
 )
 
@@ -70,6 +71,70 @@ func TestHTTPHeaderFromProtoPreservesRepeatedHeaders(t *testing.T) {
 	got := headers.Values("Set-Cookie")
 	if len(got) != 2 || got[0] != "a=1" || got[1] != "b=2" {
 		t.Fatalf("expected repeated Set-Cookie values to be preserved, got %#v", got)
+	}
+}
+
+func TestHTTPHeaderFromProtoMergesNamesAndResetsEmptyValues(t *testing.T) {
+	values := []*HTTPHeader{
+		nil,
+		{Name: "", Values: []string{"ignored"}},
+		{Name: "set-cookie", Values: []string{"a=1", "b=2"}},
+		{Name: "Set-Cookie", Values: []string{"c=3"}},
+		{Name: "x-reset", Values: []string{"discarded"}},
+		{Name: "X-Reset"},
+		{Name: "x-reset", Values: []string{"retained"}},
+		{Name: "X-Empty", Values: []string{}},
+		{Name: "x-raw-empty"},
+		{Name: "X-Adjacent", Values: []string{"unchanged"}},
+	}
+	got := HTTPHeaderFromProto(map[string]string{"X-Legacy": "ignored"}, values)
+	want := http.Header{
+		"Set-Cookie": {"a=1", "b=2", "c=3"},
+		"X-Reset":    {"retained"}, "X-Empty": nil, "X-Adjacent": {"unchanged"},
+		"x-raw-empty": nil,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded headers = %#v, want %#v", got, want)
+	}
+	values[2].Values[0] = "changed source"
+	if got.Get("Set-Cookie") != "a=1" {
+		t.Fatal("source mutation changed the decoded headers")
+	}
+	got["Set-Cookie"][1] = "changed result"
+	if values[2].Values[1] != "b=2" {
+		t.Fatal("decoded header mutation changed the wire message")
+	}
+	got["X-Empty"] = append(got["X-Empty"], "new")
+	got["X-Reset"] = append(got["X-Reset"], "extra")
+	if got.Get("X-Adjacent") != "unchanged" {
+		t.Fatal("append overwrote an adjacent header")
+	}
+	if empty := HTTPHeaderFromProto(nil, nil); empty == nil || len(empty) != 0 {
+		t.Fatal("empty wire headers must decode to a writable header map")
+	}
+}
+
+var benchmarkHTTPHeaders http.Header
+
+func BenchmarkHTTPHeaderFromProto(b *testing.B) {
+	for _, count := range []int{0, 8, 32} {
+		for _, repeated := range []bool{false, true} {
+			b.Run(fmt.Sprintf("Headers%d/Repeated%v", count, repeated), func(b *testing.B) {
+				legacy := make(map[string]string, count)
+				var values []*HTTPHeader
+				for i := 0; i < count; i++ {
+					name := fmt.Sprintf("X-Header-%d", i)
+					legacy[name] = "first"
+					if repeated {
+						values = append(values, &HTTPHeader{Name: name, Values: []string{"first", "second"}})
+					}
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					benchmarkHTTPHeaders = HTTPHeaderFromProto(legacy, values)
+				}
+			})
+		}
 	}
 }
 

@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	pb "github.com/SimonWaldherr/HARP/harp"
@@ -73,6 +75,71 @@ func TestHTTPHandlerForwardedRequestBodies(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestCopyHTTPHeadersPreservesValuesAndOwnership(t *testing.T) {
+	src := http.Header{"set-cookie": {"a=1", "b=2"}, "X-Trace": {"trace"}, "X-Empty": nil}
+	dst := http.Header{"Set-Cookie": {"old"}, "X-Empty": {"old"}, "X-Existing": {"retained"}}
+	copyHTTPHeaders(dst, src)
+	want := http.Header{"Set-Cookie": {"a=1", "b=2"}, "X-Trace": {"trace"}, "X-Existing": {"retained"}}
+	if !reflect.DeepEqual(dst, want) {
+		t.Fatalf("copied headers = %#v, want %#v", dst, want)
+	}
+	src["set-cookie"][0] = "source changed"
+	if dst.Get("Set-Cookie") != "a=1" {
+		t.Fatal("source mutation changed destination headers")
+	}
+	dst["Set-Cookie"][1] = "destination changed"
+	if src["set-cookie"][1] != "b=2" {
+		t.Fatal("destination mutation changed source headers")
+	}
+	dst["Set-Cookie"] = append(dst["Set-Cookie"], "c=3")
+	if dst.Get("X-Trace") != "trace" {
+		t.Fatal("append overwrote another header")
+	}
+}
+
+func TestConcurrentResponsesDoNotMutateWireHeaders(t *testing.T) {
+	for _, repeated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("repeated=%v", repeated), func(t *testing.T) {
+			headers := http.Header{
+				"Content-Type": {"text/plain"}, "Set-Cookie": {"a=1", "b=2"},
+				"Connection": {"X-Backend-Hop, keep-alive"}, "X-Backend-Hop": {"removed"},
+				pb.StreamHeader: {"false"}, "Via": {"1.0 upstream"},
+			}
+			resp := &pb.HTTPResponse{Status: http.StatusOK, Body: "body", Headers: pb.HeaderMapFromHTTP(headers)}
+			if repeated {
+				resp.HeaderValues = pb.HeaderValuesFromHTTP(headers)
+			}
+			before := pb.HTTPHeaderFromProto(resp.Headers, resp.HeaderValues)
+			var wg sync.WaitGroup
+			for i := 0; i < 16; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for _, write := range []func(http.ResponseWriter){
+						func(w http.ResponseWriter) { writeCachedResponse(w, http.MethodGet, resp) },
+						func(w http.ResponseWriter) { writeHTTPResponse(w, resp) },
+					} {
+						rec := httptest.NewRecorder()
+						write(rec)
+						got := rec.Header()
+						if got.Get("Connection") != "" || got.Get("X-Backend-Hop") != "" || got.Get(pb.StreamHeader) != "" {
+							t.Error("transport headers reached the HTTP response")
+						}
+						if !reflect.DeepEqual(got.Values("Set-Cookie"), before.Values("Set-Cookie")) || !reflect.DeepEqual(got.Values("Via"), []string{"1.0 upstream", "1.1 harp"}) {
+							t.Errorf("response values changed: %v", got)
+						}
+						got["Set-Cookie"][0] = "changed response"
+					}
+				}()
+			}
+			wg.Wait()
+			if after := pb.HTTPHeaderFromProto(resp.Headers, resp.HeaderValues); !reflect.DeepEqual(after, before) {
+				t.Fatal("writing a response mutated shared wire headers")
+			}
+		})
 	}
 }
 

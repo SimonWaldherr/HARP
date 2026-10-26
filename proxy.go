@@ -2424,28 +2424,40 @@ func filterInternalHeaders(headers map[string]string) map[string]string {
 	return out
 }
 
+// filterInternalHTTPHeaders removes transport headers in place. Callers pass
+// freshly decoded headers so wire messages and cached responses stay untouched.
 func filterInternalHTTPHeaders(headers http.Header) http.Header {
-	out := make(http.Header, len(headers))
+	if headers == nil {
+		return make(http.Header)
+	}
 	connectionTokens := hopByHopConnectionTokens(headers)
-	for k, values := range headers {
+	for k := range headers {
 		if strings.EqualFold(k, pb.StreamHeader) ||
 			strings.EqualFold(k, pb.StreamEndHeader) ||
 			strings.EqualFold(k, pb.StreamTypeHeader) ||
 			isHopByHopHeader(k) ||
 			(len(connectionTokens) > 0 && connectionTokens[strings.ToLower(k)]) {
-			continue
+			delete(headers, k)
 		}
-		out[k] = append([]string(nil), values...)
 	}
-	return out
+	return headers
 }
 
 func copyHTTPHeaders(dst, src http.Header) {
+	valueCount := 0
+	for _, values := range src {
+		valueCount += len(values)
+	}
+	storage := make([]string, valueCount)
 	for k, values := range src {
-		dst.Del(k)
-		for _, value := range values {
-			dst.Add(k, value)
+		key := http.CanonicalHeaderKey(k)
+		if len(values) == 0 {
+			delete(dst, key)
+			continue
 		}
+		n := copy(storage, values)
+		dst[key] = storage[:n:n]
+		storage = storage[n:]
 	}
 }
 
