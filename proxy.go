@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"container/heap"
 	"context"
 	"crypto/sha256"
@@ -361,9 +362,12 @@ func (mc *MemoryCache) Size() int {
 }
 
 type DiskCache struct {
-	dir string
-	ttl time.Duration
+	dir   string
+	ttl   time.Duration
+	locks [64]sync.Mutex
 }
+
+var diskCacheLockSeed = maphash.MakeSeed()
 
 func NewDiskCache(dir string) *DiskCache {
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -386,12 +390,12 @@ func (dc *DiskCache) Get(key string) (*pb.HTTPResponse, bool) {
 		Resp      *pb.HTTPResponse `json:"resp"`
 		ExpiresAt time.Time        `json:"expiresAt"`
 	}
-	if err := json.Unmarshal(data, &item); err != nil {
-		_ = os.Remove(filename)
+	if err := json.Unmarshal(data, &item); err != nil || item.Resp == nil {
+		dc.removeIfUnchanged(filename, data)
 		return nil, false
 	}
 	if time.Now().After(item.ExpiresAt) {
-		os.Remove(filename)
+		dc.removeIfUnchanged(filename, data)
 		return nil, false
 	}
 	return item.Resp, true
@@ -426,8 +430,32 @@ func (dc *DiskCache) Set(key string, resp *pb.HTTPResponse) {
 		logError("Error closing temporary cache file: %v", err)
 		return
 	}
-	if err := os.Rename(tempName, dc.cacheFile(key)); err != nil {
+	filename := dc.cacheFile(key)
+	lock := dc.lockForFile(filename)
+	lock.Lock()
+	err = os.Rename(tempName, filename)
+	lock.Unlock()
+	if err != nil {
 		logError("Error committing cache file: %v", err)
+	}
+}
+
+func (dc *DiskCache) lockForFile(filename string) *sync.Mutex {
+	return &dc.locks[maphash.String(diskCacheLockSeed, filename)%uint64(len(dc.locks))]
+}
+
+// A stale read must not delete an entry that Set replaced in the meantime.
+func (dc *DiskCache) removeIfUnchanged(filename string, previous []byte) {
+	lock := dc.lockForFile(filename)
+	lock.Lock()
+	defer lock.Unlock()
+	info, err := os.Stat(filename)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(previous)) {
+		return
+	}
+	current, err := os.ReadFile(filename)
+	if err == nil && bytes.Equal(current, previous) {
+		_ = os.Remove(filename)
 	}
 }
 
@@ -445,21 +473,35 @@ func (dc *DiskCache) Delete(key string) {
 }
 
 func (dc *DiskCache) Clear() {
-	files, err := filepath.Glob(filepath.Join(dc.dir, "*.json"))
+	entries, err := os.ReadDir(dc.dir)
 	if err != nil {
 		return
 	}
-	for _, file := range files {
-		os.Remove(file)
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".json") {
+			_ = os.Remove(filepath.Join(dc.dir, entry.Name()))
+		}
 	}
 }
 
 func (dc *DiskCache) Size() int {
-	files, err := filepath.Glob(filepath.Join(dc.dir, "*.json"))
+	dir, err := os.Open(dc.dir)
 	if err != nil {
 		return 0
 	}
-	return len(files)
+	defer dir.Close()
+	count := 0
+	for {
+		names, err := dir.Readdirnames(256)
+		for _, name := range names {
+			if strings.HasSuffix(name, ".json") {
+				count++
+			}
+		}
+		if err != nil {
+			return count
+		}
+	}
 }
 
 var cacheStore Cache
@@ -2437,6 +2479,9 @@ func filterInternalHTTPHeaders(headers http.Header) http.Header {
 			strings.EqualFold(k, pb.StreamTypeHeader) ||
 			isHopByHopHeader(k) ||
 			(len(connectionTokens) > 0 && connectionTokens[strings.ToLower(k)]) {
+			// Decoded values share backing storage. Drop removed values so a
+			// surviving header cannot retain them for the response lifetime.
+			clear(headers[k])
 			delete(headers, k)
 		}
 	}

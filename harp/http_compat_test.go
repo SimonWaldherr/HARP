@@ -114,6 +114,25 @@ func TestHTTPHeaderFromProtoMergesNamesAndResetsEmptyValues(t *testing.T) {
 	}
 }
 
+func TestHTTPHeaderFromProtoManyEntries(t *testing.T) {
+	values := make([]*HTTPHeader, 10000)
+	for i := range values {
+		values[i] = &HTTPHeader{Name: "X-Empty"}
+	}
+	for i := 0; i < 128; i++ {
+		values = append(values, &HTTPHeader{Name: fmt.Sprintf("X-Value-%d", i), Values: []string{fmt.Sprint(i)}})
+	}
+	got := HTTPHeaderFromProto(nil, values)
+	if len(got) != 129 || got["X-Empty"] != nil {
+		t.Fatalf("unexpected decoded headers: %d entries", len(got))
+	}
+	for i := 0; i < 128; i++ {
+		if got.Get(fmt.Sprintf("X-Value-%d", i)) != fmt.Sprint(i) {
+			t.Fatalf("missing header %d", i)
+		}
+	}
+}
+
 var benchmarkHTTPHeaders http.Header
 
 func BenchmarkHTTPHeaderFromProto(b *testing.B) {
@@ -135,6 +154,17 @@ func BenchmarkHTTPHeaderFromProto(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func BenchmarkHTTPHeaderFromProtoDuplicateEmpty(b *testing.B) {
+	values := make([]*HTTPHeader, 10000)
+	for i := range values {
+		values[i] = &HTTPHeader{Name: "X-Empty"}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		benchmarkHTTPHeaders = HTTPHeaderFromProto(nil, values)
 	}
 }
 

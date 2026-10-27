@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	pb "github.com/SimonWaldherr/HARP/harp"
 	"google.golang.org/grpc"
@@ -286,11 +287,15 @@ func (h *RemoteHelper) sendResponse(
 	body string,
 	sendMu *sync.Mutex,
 ) error {
+	legacyBody := ""
+	if utf8.ValidString(body) {
+		legacyBody = body
+	}
 	respProto := &pb.HTTPResponse{
 		Status:       int32(statusCode),
 		Headers:      headers,
 		HeaderValues: pb.HeaderValuesFromHTTP(pb.HTTPHeaderFromProto(headers, nil)),
-		Body:         pb.BodyStringForLegacy([]byte(body)),
+		Body:         legacyBody,
 		BodyBytes:    []byte(body),
 		RequestId:    reqProto.RequestId,
 		Timestamp:    time.Now().UnixNano(),

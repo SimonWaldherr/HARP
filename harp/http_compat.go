@@ -52,6 +52,9 @@ func HeaderMapFromHTTP(h http.Header) map[string]string {
 // representation, falling back to the legacy map when needed.
 // The returned map and value slices are independent of both wire formats.
 func HTTPHeaderFromProto(legacy map[string]string, values []*HTTPHeader) http.Header {
+	// Repeated wire entries may all name the same header. Avoid allocating a
+	// large map for duplicates; maps can grow normally for distinct headers.
+	const maxInitialHeaders = 64
 	if len(values) > 0 {
 		headerCount, valueCount := 0, 0
 		for _, header := range values {
@@ -60,7 +63,7 @@ func HTTPHeaderFromProto(legacy map[string]string, values []*HTTPHeader) http.He
 				valueCount += len(header.Values)
 			}
 		}
-		out := make(http.Header, headerCount)
+		out := make(http.Header, min(headerCount, maxInitialHeaders))
 		storage := make([]string, valueCount)
 		for _, header := range values {
 			if header == nil || header.Name == "" {
@@ -82,7 +85,7 @@ func HTTPHeaderFromProto(legacy map[string]string, values []*HTTPHeader) http.He
 		return out
 	}
 	// Each result owns its values; capped slices also isolate later appends.
-	out := make(http.Header, len(legacy))
+	out := make(http.Header, min(len(legacy), maxInitialHeaders))
 	storage := make([]string, len(legacy))
 	i := 0
 	for name, value := range legacy {

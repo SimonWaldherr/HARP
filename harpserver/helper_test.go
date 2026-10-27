@@ -1,6 +1,7 @@
 package harpserver
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -128,6 +129,29 @@ func TestRemoteHelperHandleRequest(t *testing.T) {
 			}
 			if resp.RequestId != reqProto.RequestId {
 				t.Errorf("path %s: RequestId mismatch: got %s, want %s", tc.path, resp.RequestId, reqProto.RequestId)
+			}
+		})
+	}
+}
+
+func TestRemoteHelperResponseTextAndBinary(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, legacy string
+	}{
+		{name: "empty"},
+		{name: "ascii", body: "response", legacy: "response"},
+		{name: "utf8", body: "Grüße", legacy: "Grüße"},
+		{name: "binary", body: string([]byte{0, 255, 128})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := &stubProxyClient{}
+			err := (&RemoteHelper{}).sendResponse(stream, &pb.HTTPRequest{RequestId: tc.name}, time.Now(), http.StatusOK, nil, tc.body, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := stream.sent.GetHttpResponse()
+			if response.Body != tc.legacy || !bytes.Equal(response.BodyBytes, []byte(tc.body)) {
+				t.Fatalf("response body = %q / %x", response.Body, response.BodyBytes)
 			}
 		})
 	}

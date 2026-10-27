@@ -100,6 +100,28 @@ func TestCopyHTTPHeadersPreservesValuesAndOwnership(t *testing.T) {
 	}
 }
 
+func TestFilterInternalHTTPHeadersClearsRemovedValues(t *testing.T) {
+	wire := []*pb.HTTPHeader{
+		{Name: "Content-Type", Values: []string{"text/event-stream"}},
+		{Name: "Connection", Values: []string{"X-Backend-Hop"}},
+		{Name: "X-Backend-Hop", Values: []string{"removed"}},
+		{Name: pb.StreamHeader, Values: []string{"true"}},
+	}
+	headers := pb.HTTPHeaderFromProto(nil, wire)
+	removed := headers["X-Backend-Hop"]
+	connection := headers["Connection"]
+	filtered := filterInternalHTTPHeaders(headers)
+	if filtered.Get("Content-Type") != "text/event-stream" || filtered.Get("X-Backend-Hop") != "" {
+		t.Fatalf("unexpected filtered headers: %v", filtered)
+	}
+	if removed[0] != "" || connection[0] != "" {
+		t.Fatal("removed header values are still retained by shared storage")
+	}
+	if wire[1].Values[0] != "X-Backend-Hop" || wire[2].Values[0] != "removed" {
+		t.Fatal("filtering changed the incoming wire message")
+	}
+}
+
 func TestConcurrentResponsesDoNotMutateWireHeaders(t *testing.T) {
 	for _, repeated := range []bool{false, true} {
 		t.Run(fmt.Sprintf("repeated=%v", repeated), func(t *testing.T) {

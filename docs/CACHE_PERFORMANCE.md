@@ -91,6 +91,36 @@ and network transport. POST measurements disable caching and recreate the body
 reader for each request. The binary payload is invalid UTF-8, so the legacy
 string field stays empty. These results do not establish end-to-end throughput.
 
+## Disk cache monitoring and concurrent replacement
+
+`DiskCache.Size` counts `.json` directory entries in bounded batches without
+collecting and sorting all names. `Clear` reads the directory literally, so
+paths containing glob metacharacters such as `[` are handled correctly.
+
+An expired or malformed read can overlap an atomic replacement of the same
+cache file. Before removing the old entry, the cache now rechecks that the
+regular file still has the same content. This check and the final rename use
+one of 64 path-sharded locks, so a stale read cannot delete a replacement made
+by the same `DiskCache` instance. This synchronization does not extend to
+separate cache instances or processes sharing a directory. Valid cache hits do
+not take these locks; unrelated keys can share a shard.
+
+Measured on 2026-10-27 with Go 1.27.3, darwin/arm64, Apple M2 Max, 12 logical
+CPUs. Each case counts empty `.json` entries in a temporary local directory;
+creating and removing the entries is outside the timed section. Values are
+medians of three 300 ms runs on the same machine.
+
+| Entries | Before ns/op | After ns/op | Before B/op | After B/op | Before allocs/op | After allocs/op |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1,324,966 | 611,210 | 200,219 | 59,322 | 2,031 | 1,050 |
+| 10,000 | 13,072,367 | 5,554,275 | 2,613,837 | 572,095 | 20,045 | 10,442 |
+
+These measurements cover the size query used by monitoring, not end-to-end
+request throughput. A separate parallel-write benchmark used 12 workers and
+1-KiB responses with both shared and distinct keys. It retained 18 allocs/op;
+filesystem timings varied substantially, so it does not establish a throughput
+change from the synchronization.
+
 ## Reproduce
 
 ```sh
@@ -98,6 +128,8 @@ go test -run '^$' -bench '^BenchmarkMemoryCache$' -benchmem -benchtime=200ms -co
 go test -race -run '^TestMemoryCache' .
 go test -run '^$' -bench 'Benchmark(HTTPHandlerCacheHit|CachedLegacyHEAD)$' -benchmem -benchtime=300ms -count=3 .
 go test -run '^$' -bench '^BenchmarkHTTPHandlerForwarded$' -benchmem -benchtime=300ms -count=3 .
+go test -run '^$' -bench '^BenchmarkDiskCache(Size|SetParallel)$' -benchmem -benchtime=300ms -count=3 .
+go test -race -run '^TestDiskCache' .
 ```
 
 The eviction benchmark cycles through capacity plus one keys. The refresh

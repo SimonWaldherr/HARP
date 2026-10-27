@@ -95,3 +95,18 @@ make vet-all build
 Tests cover admission and queue limits, worker reuse, shutdown, lease renewal
 under overload, response ownership, retained buffer sizes, connection removal,
 and recovery after an uncached 503 response.
+
+## RemoteHelper response bodies
+
+For valid UTF-8, `RemoteHelper` reuses its existing response string for the
+legacy field and copies it once into the binary field. Invalid UTF-8 still uses
+only the binary field. A returned substring can retain its larger backing string
+for as long as the message remains in use. A local handler benchmark on
+2026-10-27 with Go 1.27.3 on an Apple M2 Max measured 131,947 to 66,408 B/op
+for a 64-KiB UTF-8 body, with allocations falling from 11 to 10. The median is
+from three 300-ms runs; network transport and Protobuf encoding are excluded.
+Timing varied widely.
+
+```sh
+go test -run '^$' -bench '^BenchmarkRemoteHelperSendResponse$' -benchmem -benchtime=300ms -count=3 ./harpserver
+```

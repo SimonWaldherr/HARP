@@ -40,3 +40,58 @@ go test -race ./harp
 
 Regression tests cover repeated-header round trips, mutation isolation in both
 directions, append isolation, and preservation of empty headers.
+
+## Header decoding and response writing
+
+`harp.HTTPHeaderFromProto` copies values into shared storage and sizes its
+output map up front for up to 64 entries. The map grows as needed for larger
+sets of distinct names; the cap avoids large allocations for duplicate names.
+Slices taken from the shared storage have their capacity limited to their own
+values; populated entries with the same canonical name merge in order. The
+returned map and slices remain independent of the wire message.
+
+The proxy removes internal and hop-by-hop response headers from this fresh map
+in place, clearing their values from the shared storage, then copies remaining
+values into the HTTP writer in one batch. This avoids an intermediate map and
+per-header allocations while keeping the writer's headers independent of the
+source. Cached responses can still be served concurrently.
+
+A shared value allocation stays alive while any of its slices is retained.
+Other callers deleting entries without clearing their values, or repeated
+entries that replace earlier values during decoding, can keep unused strings
+alive until that allocation is released.
+
+In a separate allocation probe on 2026-10-27, decoding 10,000 empty entries
+with the same name allocated about 787,000 B with the unbounded map hint and
+5,500 B with the cap. Input allocation was excluded.
+
+Measured on 2026-10-25 with Go 1.27.3, darwin/arm64, Apple M2 Max, 12 logical
+CPUs. The baseline is `ef247e3` with the same additional benchmarks. Baseline
+and optimized binaries ran alternately for three 300 ms runs per case; values
+below are medians. Repeated-header decoding uses two values per header. The
+forwarded GET benchmark uses eight single-value response headers.
+
+| Case | Before ns/op | After ns/op | Before B/op | After B/op | Before allocs/op | After allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Decode 32 legacy headers | 3,591 | 1,582 | 5,816 | 3,288 | 41 | 5 |
+| Decode 32 repeated headers | 4,435 | 1,535 | 6,840 | 3,928 | 73 | 5 |
+| Forwarded GET | 7,955 | 7,533 | 8,712 | 8,184 | 114 | 89 |
+| Cached GET | 4,213 | 4,098 | 4,515 | 4,098 | 59 | 55 |
+| Parallel cached GET | 2,950 | 3,040 | 4,516 | 4,100 | 59 | 55 |
+| Parallel cached HEAD | 2,946 | 2,828 | 4,468 | 4,052 | 58 | 54 |
+
+Forwarded GET allocates approximately 22% fewer objects. Empty decoding still
+uses 48 B/op and one allocation. Full-handler timing changes are small and
+include a parallel GET regression in this run; the consistent improvement is
+lower allocation pressure. These benchmarks include handler and `httptest`
+recorder costs, excluding network transport, gRPC encoding, and backend work.
+
+```sh
+go test -run '^$' -bench '^BenchmarkHTTPHeaderFromProto$' -benchmem -benchtime=300ms -count=3 ./harp
+go test -run '^$' -bench '^BenchmarkHTTPHandler(CacheHit|CacheHitParallel|Forwarded)$' -benchmem -benchtime=300ms -count=3 .
+make test-race-all
+```
+
+Regression tests cover mixed-case duplicate names, empty headers, repeated
+cookies, append isolation, transport-header removal, and concurrent response
+writes without mutating the wire message or cached values.
