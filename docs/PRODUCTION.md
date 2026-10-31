@@ -45,10 +45,33 @@ it on a public interface.
 
 ## Caching
 
-HARP caches non-streaming `GET` responses when `enableCache` is true and
-`cacheType` is not `none`. Streaming responses such as SSE and token streams are
-not cached. Use conservative TTLs for authenticated or frequently changing
-routes.
+When `enableCache` is true, HARP caches eligible non-streaming `GET` responses
+with status 200 for the configured `cacheTTL`. `HEAD` can reuse a cached `GET`
+response. Requests containing cookies, forwarded authorization, range or
+conditional headers bypass the cache. Noncanonical header maps injected by
+middleware also bypass it. Route Basic Auth is checked first and removed before
+forwarding; a response behind a shared route credential can be cached if its
+other headers allow it.
+
+Responses with cookies, `Pragma`, `Expires`, `Age`, `Content-Range`, `Vary: *`,
+or `Cache-Control` directives other than `public`, `no-transform`, and
+`immutable` are not stored.
+HARP also avoids storing responses that vary on headers excluded from cache
+keys. Request cache directives bypass caching, except `only-if-cached`, which
+returns 504 on a miss. A matching available backend is still required for a
+cache lookup.
+
+The cache key includes the request host, URL, body and all values of forwarded
+headers except `Cache-Control`, `Pragma`, `Via`, `Forwarded`, `X-Request-ID`
+and `X-Forwarded-For`. A response that varies on an excluded header is not
+stored. This is a conservative cache, not a complete HTTP freshness
+implementation. Disable it for private or dynamic routes unless the backend
+supplies correct cache and `Vary` headers. Changing the cache-key format makes
+existing disk entries unreachable; clear the cache or remove the old cache
+directory to reclaim that space.
+
+Requests exceeding `maxRequestBodySize` are rejected with 413. A body shorter
+than its declared `Content-Length` is rejected with 400 before forwarding.
 
 ## Load Balancing
 

@@ -78,6 +78,18 @@ func TestHTTPHandlerForwardedRequestBodies(t *testing.T) {
 	}
 }
 
+func TestHTTPHandlerRejectsTruncatedRequest(t *testing.T) {
+	req, conn := setupCachedRequest(t, http.MethodPost)
+	body := newTrackedReadCloser([]byte("short"))
+	req.Body, req.ContentLength = body, 10
+	conn.stream = nil // A truncated request must not be forwarded.
+	rec := httptest.NewRecorder()
+	httpHandler(rec, req)
+	if rec.Code != http.StatusBadRequest || !body.closed || conn.inflight.Load() != 0 {
+		t.Fatalf("truncated request: status=%d closed=%v inflight=%d", rec.Code, body.closed, conn.inflight.Load())
+	}
+}
+
 func TestCopyHTTPHeadersPreservesValuesAndOwnership(t *testing.T) {
 	src := http.Header{"set-cookie": {"a=1", "b=2"}, "X-Trace": {"trace"}, "X-Empty": nil}
 	dst := http.Header{"Set-Cookie": {"old"}, "X-Empty": {"old"}, "X-Existing": {"retained"}}
@@ -119,6 +131,19 @@ func TestFilterInternalHTTPHeadersClearsRemovedValues(t *testing.T) {
 	}
 	if wire[1].Values[0] != "X-Backend-Hop" || wire[2].Values[0] != "removed" {
 		t.Fatal("filtering changed the incoming wire message")
+	}
+}
+
+func TestDeleteHTTPHeaderClearsRemovedValues(t *testing.T) {
+	wire := []*pb.HTTPHeader{
+		{Name: "Content-Type", Values: []string{"text/plain"}},
+		{Name: "X-Request-ID", Values: []string{"backend-id"}},
+	}
+	headers := pb.HTTPHeaderFromProto(nil, wire)
+	removed := headers.Values("X-Request-ID")
+	deleteHTTPHeader(headers, "X-Request-ID")
+	if removed[0] != "" || headers.Get("Content-Type") != "text/plain" || wire[1].Values[0] != "backend-id" {
+		t.Fatal("header removal retained values or changed unrelated data")
 	}
 }
 

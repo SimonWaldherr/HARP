@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	_ "embed"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -637,6 +638,9 @@ var errRequestBodyTooLarge = errors.New("request body too large")
 
 func readRequestBody(r *http.Request, maxSize int64) ([]byte, error) {
 	if r.Body == nil || r.Body == http.NoBody {
+		if r.ContentLength > 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, nil
 	}
 	defer r.Body.Close()
@@ -646,18 +650,17 @@ func readRequestBody(r *http.Request, maxSize int64) ([]byte, error) {
 	maxInt := int64(^uint(0) >> 1)
 	if r.ContentLength > 0 && r.ContentLength <= maxInt {
 		body := make([]byte, int(r.ContentLength))
-		n, err := io.ReadFull(r.Body, body)
-		if err == nil {
-			return body, nil
+		if _, err := io.ReadFull(r.Body, body); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
 		}
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return body[:n], nil
-		}
-		return nil, err
+		return body, nil
 	}
 
 	var reader io.Reader = r.Body
-	if maxSize > 0 {
+	if maxSize > 0 && maxSize < int64(1<<63-1) {
 		reader = io.LimitReader(r.Body, maxSize+1)
 	}
 	body, err := io.ReadAll(reader)
@@ -686,9 +689,13 @@ func responseBodyAllowed(method string, status int) bool {
 
 func writeCachedResponse(w http.ResponseWriter, method string, resp *pb.HTTPResponse) {
 	status := int(resp.Status)
+	requestID := w.Header().Get("X-Request-ID")
 	respHeaders := filterInternalHTTPHeaders(pb.HTTPHeaderFromProto(resp.Headers, resp.HeaderValues))
 	appendVia(respHeaders)
 	copyHTTPHeaders(w.Header(), respHeaders)
+	if requestID != "" {
+		w.Header().Set("X-Request-ID", requestID)
+	}
 	if method == http.MethodHead && respHeaders.Get("Content-Length") == "" && responseBodyAllowed(http.MethodGet, status) {
 		w.Header().Set("Content-Length", strconv.Itoa(responseBodyLength(resp)))
 	}
@@ -709,56 +716,165 @@ func responseBodyLength(resp *pb.HTTPResponse) int {
 }
 
 // getCacheKey computes a key for caching.
-func getCacheKey(method, url string, headers map[string]string, body string) string {
+func getCacheKey(method, authority, url string, headers http.Header, body []byte) string {
 	type cacheHeader struct {
-		name  string
-		value string
+		name   string
+		values []string
 	}
 	var headerStorage [16]cacheHeader
 	cacheHeaders := headerStorage[:0]
-	for key, value := range headers {
+	for key, values := range headers {
 		if isVolatileCacheHeader(key) {
 			continue
 		}
-		cacheHeaders = append(cacheHeaders, cacheHeader{name: key, value: value})
+		cacheHeaders = append(cacheHeaders, cacheHeader{name: key, values: values})
 	}
 	slices.SortFunc(cacheHeaders, func(a, b cacheHeader) int {
 		if cmp := compareASCIIFold(a.name, b.name); cmp != 0 {
 			return cmp
 		}
-		return strings.Compare(a.value, b.value)
+		return strings.Compare(a.name, b.name)
 	})
 
 	var inputStorage [1024]byte
 	input := inputStorage[:0]
+	// Version the format so old disk entries cannot be mistaken for entries
+	// keyed by all request header values. Lengths keep fields unambiguous.
+	input = append(input, "harp-cache-v2"...)
+	input = binary.AppendUvarint(input, uint64(len(method)))
 	input = append(input, method...)
-	input = append(input, 0)
+	input = binary.AppendUvarint(input, uint64(len(authority)))
+	input = append(input, authority...)
+	input = binary.AppendUvarint(input, uint64(len(url)))
 	input = append(input, url...)
-	input = append(input, 0)
+	input = binary.AppendUvarint(input, uint64(len(cacheHeaders)))
 	for _, header := range cacheHeaders {
+		input = binary.AppendUvarint(input, uint64(len(header.name)))
 		for i := range header.name {
 			input = append(input, lowerASCII(header.name[i]))
 		}
-		input = append(input, 0)
-		input = append(input, header.value...)
-		input = append(input, 0)
+		input = binary.AppendUvarint(input, uint64(len(header.values)))
+		for _, value := range header.values {
+			input = binary.AppendUvarint(input, uint64(len(value)))
+			input = append(input, value...)
+		}
 	}
-	input = append(input, body...)
-	sum := sha256.Sum256(input)
+	var sum [sha256.Size]byte
+	if len(body) == 0 {
+		sum = sha256.Sum256(input)
+	} else {
+		// Hash bodies separately so large cacheable GET bodies are not copied
+		// into a temporary buffer just to construct the cache key.
+		h := sha256.New()
+		_, _ = h.Write(input)
+		_, _ = h.Write(body)
+		h.Sum(sum[:0])
+	}
 	var encoded [sha256.Size * 2]byte
 	hex.Encode(encoded[:], sum[:])
 	return string(encoded[:])
 }
 
-// isVolatileCacheHeader identifies proxy-generated request metadata that does
-// not change the representation returned by a backend. Including these fields
-// would create a unique cache entry per request or client address.
+// cacheRequestPolicy is deliberately conservative: entries have a configured
+// TTL, but do not retain the origin age needed to honor freshness directives.
+func cacheRequestPolicy(headers http.Header, forwardHeaders http.Header) (eligible, onlyIfCached bool) {
+	eligible = true
+	for name, values := range headers {
+		switch {
+		case strings.EqualFold(name, "Cookie"), strings.EqualFold(name, "Cookie2"),
+			strings.EqualFold(name, "Range"), len(name) >= 3 && strings.EqualFold(name[:3], "If-"):
+			eligible = false
+		case strings.EqualFold(name, "Cache-Control"):
+			for _, value := range values {
+				for _, directive := range strings.Split(value, ",") {
+					name, _, _ := strings.Cut(strings.TrimSpace(directive), "=")
+					name = strings.TrimSpace(name)
+					if strings.EqualFold(name, "only-if-cached") {
+						onlyIfCached = true
+					} else if name != "" {
+						eligible = false
+					}
+				}
+			}
+		case strings.EqualFold(name, "Pragma"):
+			eligible = false
+		}
+	}
+	for name := range forwardHeaders {
+		// Noncanonical duplicate names could be merged in map iteration order
+		// when forwarded, so their effective value order is not stable.
+		if strings.EqualFold(name, "Authorization") || http.CanonicalHeaderKey(name) != name {
+			eligible = false
+		}
+	}
+	return eligible, onlyIfCached
+}
+
+func cacheResponseEligible(resp *pb.HTTPResponse) bool {
+	if resp.Status != http.StatusOK {
+		return false
+	}
+	// Check both wire forms directly: duplicate or empty header entries may
+	// otherwise hide a restriction when the HTTP headers are reconstructed.
+	for _, header := range resp.HeaderValues {
+		if header != nil && !cacheResponseHeaderEligible(header.Name, header.Values) {
+			return false
+		}
+	}
+	for name, value := range resp.Headers {
+		if !cacheResponseHeaderEligible(name, []string{value}) {
+			return false
+		}
+	}
+	return true
+}
+
+func cacheResponseHeaderEligible(name string, values []string) bool {
+	switch {
+	case strings.EqualFold(name, "Set-Cookie"), strings.EqualFold(name, "Set-Cookie2"),
+		strings.EqualFold(name, "Pragma"), strings.EqualFold(name, "Expires"),
+		strings.EqualFold(name, "Age"), strings.EqualFold(name, "Content-Range"):
+		return false
+	case strings.EqualFold(name, "Cache-Control"):
+		for _, value := range values {
+			for _, directive := range strings.Split(value, ",") {
+				name, _, hasValue := strings.Cut(strings.TrimSpace(directive), "=")
+				switch strings.ToLower(strings.TrimSpace(name)) {
+				case "", "public", "no-transform", "immutable":
+					// These do not require an age or revalidation policy.
+					if hasValue {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+		}
+	case strings.EqualFold(name, "Vary"):
+		for _, value := range values {
+			for _, field := range strings.Split(value, ",") {
+				field = strings.TrimSpace(field)
+				if field == "*" || isVolatileCacheHeader(field) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// isVolatileCacheHeader identifies request metadata excluded from cache keys.
+// Responses that vary on any of these fields are not stored.
 func isVolatileCacheHeader(name string) bool {
 	switch len(name) {
 	case len("Via"):
 		return strings.EqualFold(name, "Via")
 	case len("Forwarded"):
 		return strings.EqualFold(name, "Forwarded")
+	case len("Pragma"):
+		return strings.EqualFold(name, "Pragma")
+	case len("Cache-Control"):
+		return strings.EqualFold(name, "Cache-Control")
 	case len("X-Request-ID"):
 		return strings.EqualFold(name, "X-Request-ID")
 	case len("X-Forwarded-For"):
@@ -1877,40 +1993,50 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	edgeRequestID := requestIDFromRequest(r)
 	w.Header().Set("X-Request-ID", edgeRequestID)
-	forwardHeaders := forwardedRequestHeaders(r)
+	var forwardHeaders http.Header
 	if isWS {
 		forwardHeaders = websocketForwardedRequestHeaders(r)
+	} else {
+		forwardHeaders = forwardedRequestHeaders(r)
 	}
 	setHTTPHeaderDefault(forwardHeaders, "X-Request-ID", edgeRequestID)
-	headers := pb.HeaderMapFromHTTP(forwardHeaders)
 	if authenticatedRoute {
-		delete(headers, "Authorization")
+		deleteHTTPHeader(forwardHeaders, "Authorization")
 	}
 
 	cacheMethod, cacheLookup := cacheLookupMethod(r.Method)
-	cacheLookup = cacheLookup && !isWS && config.EnableCache && cacheStore != nil
+	onlyIfCached := false
+	if cacheLookup {
+		requestCacheable, onlyCached := cacheRequestPolicy(r.Header, forwardHeaders)
+		onlyIfCached = onlyCached
+		cacheLookup = requestCacheable && !isWS && config.EnableCache && cacheStore != nil
+	}
 	cacheStoreResponse := cacheLookup && r.Method == http.MethodGet
 	var cacheKey string
 	if cacheLookup {
-		var cacheBody string
+		var cacheBody []byte
 		if r.Method != http.MethodHead {
-			cacheBody = string(bodyBytes)
+			cacheBody = bodyBytes
 		}
-		cacheKey = getCacheKey(cacheMethod, r.URL.String(), headers, cacheBody)
+		cacheKey = getCacheKey(cacheMethod, r.Host, r.URL.String(), forwardHeaders, cacheBody)
 		if resp, ok := cacheStore.Get(cacheKey); ok {
-			logDebug("Cache hit for %s", r.URL.String())
-			metrics.CacheHits.Add(1)
-			writeCachedResponse(w, r.Method, resp)
-			return
+			if resp != nil && resp.Status == http.StatusOK {
+				logDebug("Cache hit for %s", r.URL.String())
+				metrics.CacheHits.Add(1)
+				writeCachedResponse(w, r.Method, resp)
+				return
+			}
 		}
 		metrics.CacheMisses.Add(1)
 	}
+	if onlyIfCached && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		http.Error(w, "No cached response available", http.StatusGatewayTimeout)
+		return
+	}
 
 	// Only backend-bound requests need the repeated wire headers and internal ID.
+	headers := pb.HeaderMapFromHTTP(forwardHeaders)
 	headerValues := pb.HeaderValuesFromHTTP(forwardHeaders)
-	if authenticatedRoute {
-		headerValues = removeHeaderValues(headerValues, "Authorization")
-	}
 	if isWS {
 		handleWebSocket(w, r, chosen, headers, headerValues)
 		return
@@ -1976,8 +2102,12 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 	case resp := <-respCh:
 		isStream := responseHeaderEnabled(resp, pb.StreamHeader)
 		firstStatus := int(resp.Status)
-		// A saturated worker pool must not turn into a cached outage.
-		cacheStoreResponse = cacheStoreResponse && firstStatus != http.StatusServiceUnavailable
+		// The gRPC response is final; interim 1xx statuses cannot complete it.
+		if firstStatus < 200 || firstStatus > 999 {
+			metrics.BackendErrors.Add(1)
+			http.Error(w, "Invalid backend response status", http.StatusBadGateway)
+			return
+		}
 		bodyAllowed := responseBodyAllowed(r.Method, firstStatus)
 		if !bodyAllowed {
 			isStream = false
@@ -1986,8 +2116,11 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 			metrics.ActiveStreams.Add(1)
 			defer metrics.ActiveStreams.Add(-1)
 		}
-		firstHTTPHeaders := filterInternalHTTPHeaders(pb.HTTPHeaderFromProto(resp.Headers, resp.HeaderValues))
-		appendVia(firstHTTPHeaders)
+		cacheStoreResponse = cacheStoreResponse && !isStream && cacheResponseEligible(resp)
+		firstHTTPHeaders := pb.HTTPHeaderFromProto(resp.Headers, resp.HeaderValues)
+		firstHTTPHeaders = filterInternalHTTPHeaders(firstHTTPHeaders)
+		// Request IDs belong to the current edge request, not to a cached response.
+		deleteHTTPHeader(firstHTTPHeaders, "X-Request-ID")
 		if isStream {
 			applyStreamDefaultsHTTP(firstHTTPHeaders, streamTypeFromResponse(resp))
 		}
@@ -2003,6 +2136,8 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 					firstHTTPHeaders.Set("Content-Length", strconv.Itoa(responseBodyLength(resp)))
 				}
 				copyHTTPHeaders(w.Header(), firstHTTPHeaders)
+				w.Header().Set("X-Request-ID", edgeRequestID)
+				appendVia(w.Header())
 				w.WriteHeader(firstStatus)
 				wroteHeaders = true
 			}
@@ -2448,6 +2583,8 @@ func deleteHeader(headers map[string]string, key string) {
 func deleteHTTPHeader(headers http.Header, key string) {
 	for k := range headers {
 		if strings.EqualFold(k, key) {
+			// Callers own these slices; clear shared batches before removal.
+			clear(headers[k])
 			delete(headers, k)
 		}
 	}
@@ -2504,17 +2641,6 @@ func copyHTTPHeaders(dst, src http.Header) {
 		dst[key] = storage[:n:n]
 		storage = storage[n:]
 	}
-}
-
-func removeHeaderValues(values []*pb.HTTPHeader, key string) []*pb.HTTPHeader {
-	out := values[:0]
-	for _, header := range values {
-		if header == nil || strings.EqualFold(header.Name, key) {
-			continue
-		}
-		out = append(out, header)
-	}
-	return out
 }
 
 func forwardedRequestHeaders(r *http.Request) http.Header {

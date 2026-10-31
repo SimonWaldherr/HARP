@@ -62,11 +62,11 @@ third isolates writing a cached HEAD response in the legacy protocol format.
 
 ## Forwarding and header filtering
 
-The handler converts a request body into a cache-key string only for an actual
-cache lookup. POST requests and requests with caching disabled avoid this extra
-copy; the binary body and valid UTF-8 legacy body are still forwarded. HEAD
-cache lookups continue to use an empty body. The legacy response header map is
-now built only when saving a response to the cache.
+The handler includes a request body in the cache key only for an eligible cache
+lookup. POST requests and requests with caching disabled avoid this work; the
+binary body and valid UTF-8 legacy body are still forwarded. HEAD cache lookups
+continue to use an empty body. The legacy response header map is built only when
+saving a response to the cache.
 
 Hop-by-hop header checks use case-insensitive comparisons without allocating
 lowercase names. Filtering only lowercases names for custom Connection tokens
@@ -90,6 +90,33 @@ stream, eight response headers, and an HTTP recorder. It excludes gRPC encoding
 and network transport. POST measurements disable caching and recreate the body
 reader for each request. The binary payload is invalid UTF-8, so the legacy
 string field stays empty. These results do not establish end-to-end throughput.
+
+## Cache keys and admission
+
+Cache keys include the request host and every value of each forwarded header,
+except the operational headers listed in the [production guide](PRODUCTION.md#caching).
+Values retain their order, and length-prefixed fields distinguish different
+header and body combinations. The versioned format prevents entries created by
+older versions from being reused under the new rules.
+
+Only eligible non-streaming 200 responses are stored. Requests with cookies,
+forwarded authorization, conditional or range headers, or cache directives
+other than `only-if-cached` bypass the cache. Response privacy and freshness
+directives, cookies, and `Vary` on excluded fields prevent storage. Cached
+responses keep the current edge request ID and add this proxy's `Via` value once.
+The production guide describes the remaining freshness limitations.
+
+On 2026-10-31 with Go 1.27.3 on an Apple M2 Max, an in-process benchmark hashing
+a 64-KiB GET body allocated 73,792 B/op and two objects before hashing the body
+separately, and 64 B/op and one object afterward. This comparison isolates the
+new key format before and after that optimization; it excludes body reading,
+network traffic, and backend execution. Timings varied widely.
+
+In the same environment, alternating three 300-ms runs of the existing handler
+benchmarks measured cached GET at 4,099 to 3,482 B/op (55 to 54 allocations)
+and forwarded GET at 8,187 to 7,035 B/op (89 to 86 allocations). The newer
+version also performs additional admission checks. Timing varied substantially,
+so these results do not establish an end-to-end throughput change.
 
 ## Disk cache monitoring and concurrent replacement
 
@@ -130,6 +157,7 @@ go test -run '^$' -bench 'Benchmark(HTTPHandlerCacheHit|CachedLegacyHEAD)$' -ben
 go test -run '^$' -bench '^BenchmarkHTTPHandlerForwarded$' -benchmem -benchtime=300ms -count=3 .
 go test -run '^$' -bench '^BenchmarkDiskCache(Size|SetParallel)$' -benchmem -benchtime=300ms -count=3 .
 go test -race -run '^TestDiskCache' .
+go test -run '^$' -bench '^BenchmarkGetCacheKeyWithBody$' -benchmem -benchtime=300ms -count=3 .
 ```
 
 The eviction benchmark cycles through capacity plus one keys. The refresh

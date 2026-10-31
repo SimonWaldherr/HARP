@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	pb "github.com/SimonWaldherr/HARP/harp"
@@ -59,9 +60,9 @@ func setupCachedRequest(tb testing.TB, method string) (*http.Request, *backendCo
 	req.SetBasicAuth("user", "secret")
 	req.Header.Add("Accept", "text/plain")
 	req.Header.Add("Accept", "application/json")
-	headers := pb.HeaderMapFromHTTP(forwardedRequestHeaders(req))
-	delete(headers, "Authorization")
-	cacheStore.Set(getCacheKey(http.MethodGet, req.URL.String(), headers, ""), &pb.HTTPResponse{
+	headers := forwardedRequestHeaders(req)
+	deleteHTTPHeader(headers, "Authorization")
+	cacheStore.Set(getCacheKey(http.MethodGet, req.Host, req.URL.String(), headers, nil), &pb.HTTPResponse{
 		Status: 200, Body: "cached body", Headers: map[string]string{"Content-Type": "text/plain"},
 	})
 	return req, conn
@@ -102,10 +103,35 @@ func TestHTTPHandlerCacheHit(t *testing.T) {
 	}
 }
 
+func TestHTTPHandlerConcurrentCacheHits(t *testing.T) {
+	req, conn := setupCachedRequest(t, http.MethodGet)
+	conn.stream = nil
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			request := req.Clone(req.Context())
+			id := fmt.Sprintf("request-%d", i)
+			request.Header.Set("X-Request-ID", id)
+			rec := httptest.NewRecorder()
+			httpHandler(rec, request)
+			if rec.Code != http.StatusOK || rec.Body.String() != "cached body" || rec.Header().Get("X-Request-ID") != id {
+				t.Errorf("unexpected cached response: %d %q", rec.Code, rec.Body.String())
+			}
+		}(i)
+	}
+	wg.Wait()
+	if metrics.CacheHits.Value() != 32 || conn.inflight.Load() != 0 {
+		t.Fatal("concurrent cache hits did not balance counters")
+	}
+}
+
 func TestHTTPHandlerCacheMissPreservesWireHeaders(t *testing.T) {
 	req, conn := setupCachedRequest(t, http.MethodGet)
 	cacheStore.Clear()
 	req.Header.Set("X-Request-ID", "caller-request-id")
+	req.Header["authorization"] = []string{"Bearer must-not-be-forwarded"}
 	stream := &cachePathBackendStream{response: &pb.HTTPResponse{Status: 200, Body: "backend body"}}
 	conn.stream = stream
 	rec := httptest.NewRecorder()
@@ -153,6 +179,276 @@ func TestHTTPHandlerDoesNotCacheWorkerOverload(t *testing.T) {
 	httpHandler(second, req)
 	if second.Code != http.StatusOK || second.Body.String() != "recovered" || metrics.CacheMisses.Value() != 2 {
 		t.Fatal("recovered backend was not queried after overload")
+	}
+}
+
+func TestHTTPHandlerCacheDistinguishesRepeatedRequestHeaders(t *testing.T) {
+	req, conn := setupCachedRequest(t, http.MethodGet)
+	cacheStore.Clear()
+	stream := &cachePathBackendStream{response: &pb.HTTPResponse{Status: http.StatusOK, Body: "first"}}
+	conn.stream = stream
+	first := httptest.NewRecorder()
+	httpHandler(first, req)
+	if first.Body.String() != "first" {
+		t.Fatal("first response was not forwarded")
+	}
+	req.Header["Accept"][1] = "image/png"
+	stream.response = &pb.HTTPResponse{Status: http.StatusOK, Body: "second"}
+	second := httptest.NewRecorder()
+	httpHandler(second, req)
+	if second.Body.String() != "second" || metrics.CacheMisses.Value() != 2 {
+		t.Fatal("different repeated header values shared a cache entry")
+	}
+	conn.stream = nil
+	third := httptest.NewRecorder()
+	httpHandler(third, req)
+	if third.Body.String() != "second" || metrics.CacheHits.Value() != 1 {
+		t.Fatal("identical repeated header values failed to reuse the cache")
+	}
+}
+
+func TestHTTPHandlerCacheSeparatesRequestHosts(t *testing.T) {
+	req, first := setupCachedRequest(t, http.MethodGet)
+	cacheStore.Clear()
+	first.stream = &cachePathBackendStream{response: &pb.HTTPResponse{Status: http.StatusOK, Body: "first host"}}
+	route := registeredRoute{path: "/cached", domainPattern: regexp.MustCompile(`^other\.example$`), username: "user", password: "secret"}
+	second := &backendConn{stream: &cachePathBackendStream{response: &pb.HTTPResponse{Status: http.StatusOK, Body: "second host"}}}
+	pool := &backendPool{route: route, conns: []*backendConn{second}}
+	backends["other"] = pool
+	backendIndex = append(backendIndex, pool)
+	backendPathIndex["/cached"] = append(backendPathIndex["/cached"], pool)
+	backendIndexedPools++
+	req.URL.Scheme, req.URL.Host = "", "" // Incoming requests use origin-form URLs.
+	req.Header.Set("X-Forwarded-Host", "shared.example")
+	firstResponse := httptest.NewRecorder()
+	httpHandler(firstResponse, req)
+	if firstResponse.Body.String() != "first host" {
+		t.Fatal("first host did not reach its backend")
+	}
+	req.Host = "other.example"
+	secondResponse := httptest.NewRecorder()
+	httpHandler(secondResponse, req)
+	if secondResponse.Body.String() != "second host" || metrics.CacheMisses.Value() != 2 {
+		t.Fatal("different request hosts shared a cache entry")
+	}
+}
+
+func TestHTTPHandlerCachedResponseKeepsRequestIDAndVia(t *testing.T) {
+	req, conn := setupCachedRequest(t, http.MethodGet)
+	cacheStore.Clear()
+	conn.stream = &cachePathBackendStream{response: &pb.HTTPResponse{
+		Status: http.StatusOK, Body: "body", Headers: map[string]string{"Via": "1.0 upstream", "X-Request-Id": "backend-id"},
+	}}
+	for _, id := range []string{"first-request", "second-request"} {
+		req.Header.Set("X-Request-ID", id)
+		rec := httptest.NewRecorder()
+		httpHandler(rec, req)
+		if got := rec.Header().Get("X-Request-ID"); got != id {
+			t.Fatalf("request ID = %q, want %q", got, id)
+		}
+		if got := rec.Header().Values("Via"); len(got) != 2 || got[0] != "1.0 upstream" || got[1] != "1.1 harp" {
+			t.Fatalf("unexpected Via headers: %v", got)
+		}
+	}
+	if metrics.CacheHits.Value() != 1 {
+		t.Fatal("second request did not use the cached response")
+	}
+}
+
+func TestHTTPHandlerBypassesCacheForSensitiveRequests(t *testing.T) {
+	for name, headers := range map[string]http.Header{
+		"cookie":        {"Cookie": {"session=secret"}},
+		"no-cache":      {"Cache-Control": {"no-cache"}},
+		"no-store":      {"Cache-Control": {"no-store"}},
+		"pragma":        {"Pragma": {"no-cache"}},
+		"max-age":       {"Cache-Control": {"max-age=0"}},
+		"range":         {"Range": {"bytes=0-2"}},
+		"if-none-match": {"If-None-Match": {`"etag"`}},
+		"if-match":      {"If-Match": {`"etag"`}},
+		"if-modified":   {"If-Modified-Since": {"Wed, 21 Oct 2015 07:28:00 GMT"}},
+		"if-unmodified": {"If-Unmodified-Since": {"Wed, 21 Oct 2015 07:28:00 GMT"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req, conn := setupCachedRequest(t, http.MethodGet)
+			cacheStore.Clear()
+			for key, values := range headers {
+				req.Header[key] = values
+			}
+			stream := &cachePathBackendStream{response: &pb.HTTPResponse{Status: http.StatusOK, Body: "first"}}
+			conn.stream = stream
+			httpHandler(httptest.NewRecorder(), req)
+			stream.response = &pb.HTTPResponse{Status: http.StatusOK, Body: "second"}
+			rec := httptest.NewRecorder()
+			httpHandler(rec, req)
+			if rec.Body.String() != "second" || cacheStore.Size() != 0 {
+				t.Fatal("sensitive request was served from or stored in cache")
+			}
+		})
+	}
+}
+
+func TestHTTPHandlerDoesNotCachePrivateResponses(t *testing.T) {
+	for name, response := range map[string]*pb.HTTPResponse{
+		"no-store":           {Status: 200, Headers: map[string]string{"Cache-Control": "public, no-store"}},
+		"private":            {Status: 200, Headers: map[string]string{"Cache-Control": "PRIVATE=\"Set-Cookie\""}},
+		"spaced-private":     {Status: 200, Headers: map[string]string{"Cache-Control": "private = \"Set-Cookie\""}},
+		"unknown-directive":  {Status: 200, Headers: map[string]string{"Cache-Control": "custom-policy=1"}},
+		"malformed-policy":   {Status: 200, Headers: map[string]string{"Cache-Control": `"no-store"`}},
+		"no-cache":           {Status: 200, Headers: map[string]string{"Cache-Control": "no-cache"}},
+		"pragma":             {Status: 200, Headers: map[string]string{"Pragma": "no-cache"}},
+		"max-age":            {Status: 200, Headers: map[string]string{"Cache-Control": "max-age=1"}},
+		"expires":            {Status: 200, Headers: map[string]string{"Expires": "Wed, 21 Oct 2015 07:28:00 GMT"}},
+		"set-cookie":         {Status: 200, Headers: map[string]string{"Set-Cookie": "sid=secret"}},
+		"set-cookie2":        {Status: 200, Headers: map[string]string{"Set-Cookie2": "sid=secret"}},
+		"invalid-public":     {Status: 200, Headers: map[string]string{"Cache-Control": "public=private"}},
+		"vary-star":          {Status: 200, Headers: map[string]string{"Vary": "*"}},
+		"vary-client-ip":     {Status: 200, Headers: map[string]string{"Vary": "X-Forwarded-For"}},
+		"partial":            {Status: http.StatusPartialContent},
+		"server-error":       {Status: http.StatusBadGateway},
+		"repeated":           {Status: 200, HeaderValues: []*pb.HTTPHeader{{Name: "Cache-Control", Values: []string{"public", "no-store"}}}},
+		"legacy-only-policy": {Status: 200, Headers: map[string]string{"Cache-Control": "no-store"}, HeaderValues: []*pb.HTTPHeader{{Name: "Content-Type", Values: []string{"text/plain"}}}},
+		"duplicate-policy":   {Status: 200, HeaderValues: []*pb.HTTPHeader{{Name: "Cache-Control", Values: []string{"no-store"}}, {Name: "Cache-Control"}}},
+		"hop-no-store":       {Status: 200, Headers: map[string]string{"Connection": "Cache-Control", "Cache-Control": "no-store"}},
+		"vary-directive":     {Status: 200, Headers: map[string]string{"Vary": "Cache-Control"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req, conn := setupCachedRequest(t, http.MethodGet)
+			cacheStore.Clear()
+			conn.stream = &cachePathBackendStream{response: response}
+			httpHandler(httptest.NewRecorder(), req)
+			if cacheStore.Size() != 0 {
+				t.Fatal("response was stored despite cache restrictions")
+			}
+		})
+	}
+}
+
+func TestHTTPHandlerCachesPublicResponse(t *testing.T) {
+	req, conn := setupCachedRequest(t, http.MethodGet)
+	cacheStore.Clear()
+	conn.stream = &cachePathBackendStream{response: &pb.HTTPResponse{Status: http.StatusOK, Headers: map[string]string{"Cache-Control": "public, no-transform"}}}
+	httpHandler(httptest.NewRecorder(), req)
+	if cacheStore.Size() != 1 {
+		t.Fatal("public response was not cached")
+	}
+}
+
+func TestHTTPHandlerBypassesCacheForForwardedAuthorization(t *testing.T) {
+	req, conn := setupCachedRequest(t, http.MethodGet)
+	cacheStore.Clear()
+	backends["cached"].route.password = ""
+	req.Header.Set("Authorization", "Bearer secret")
+	stream := &cachePathBackendStream{response: &pb.HTTPResponse{Status: http.StatusOK, Body: "first"}}
+	conn.stream = stream
+	httpHandler(httptest.NewRecorder(), req)
+	stream.response = &pb.HTTPResponse{Status: http.StatusOK, Body: "second"}
+	rec := httptest.NewRecorder()
+	httpHandler(rec, req)
+	if rec.Body.String() != "second" || cacheStore.Size() != 0 || stream.request.Headers["Authorization"] != "Bearer secret" {
+		t.Fatal("forwarded authorization was cached or lost")
+	}
+}
+
+func TestHTTPHandlerBypassesCacheForNoncanonicalHeaderNames(t *testing.T) {
+	req, conn := setupCachedRequest(t, http.MethodGet)
+	cacheStore.Clear()
+	req.Header["accept"] = []string{"other"}
+	stream := &cachePathBackendStream{response: &pb.HTTPResponse{Status: http.StatusOK, Body: "first"}}
+	conn.stream = stream
+	httpHandler(httptest.NewRecorder(), req)
+	stream.response = &pb.HTTPResponse{Status: http.StatusOK, Body: "second"}
+	rec := httptest.NewRecorder()
+	httpHandler(rec, req)
+	if rec.Body.String() != "second" || cacheStore.Size() != 0 {
+		t.Fatal("noncanonical header map was cached")
+	}
+}
+
+func TestHTTPHandlerOnlyIfCached(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		directive string
+		clear     bool
+		want      int
+	}{
+		{name: "hit", directive: "only-if-cached", want: http.StatusOK},
+		{name: "miss", directive: "only-if-cached", clear: true, want: http.StatusGatewayTimeout},
+		{name: "no-cache", directive: "only-if-cached, no-cache", want: http.StatusGatewayTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, conn := setupCachedRequest(t, http.MethodGet)
+			if tc.clear {
+				cacheStore.Clear()
+			}
+			req.Header.Set("Cache-Control", tc.directive)
+			conn.stream = nil // The request must not reach the backend.
+			rec := httptest.NewRecorder()
+			httpHandler(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.want)
+			}
+		})
+	}
+}
+
+func TestHTTPHandlerNoCacheBypassesExistingEntry(t *testing.T) {
+	req, conn := setupCachedRequest(t, http.MethodGet)
+	req.Header.Set("Cache-Control", "no-cache")
+	conn.stream = &cachePathBackendStream{response: &pb.HTTPResponse{Status: http.StatusOK, Body: "fresh"}}
+	rec := httptest.NewRecorder()
+	httpHandler(rec, req)
+	if rec.Body.String() != "fresh" || metrics.CacheHits.Value() != 0 {
+		t.Fatal("no-cache request reused an existing entry")
+	}
+}
+
+func TestHTTPHandlerIgnoresInvalidCachedResponse(t *testing.T) {
+	for _, invalid := range []*pb.HTTPResponse{nil, {Status: 1000}} {
+		req, conn := setupCachedRequest(t, http.MethodGet)
+		headers := forwardedRequestHeaders(req)
+		deleteHTTPHeader(headers, "Authorization")
+		key := getCacheKey(http.MethodGet, req.Host, req.URL.String(), headers, nil)
+		cacheStore.Set(key, invalid)
+		conn.stream = &cachePathBackendStream{response: &pb.HTTPResponse{Status: http.StatusOK, Body: "fresh"}}
+		rec := httptest.NewRecorder()
+		httpHandler(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.String() != "fresh" || metrics.CacheHits.Value() != 0 {
+			t.Fatal("invalid cached response was returned")
+		}
+	}
+}
+
+func TestHTTPHandlerRejectsInvalidBackendStatus(t *testing.T) {
+	for _, status := range []int32{-1, 0, 99, 100, 101, 103, 199, 1000} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			req, conn := setupCachedRequest(t, http.MethodGet)
+			cacheStore.Clear()
+			conn.stream = &cachePathBackendStream{response: &pb.HTTPResponse{Status: status}}
+			rec := httptest.NewRecorder()
+			httpHandler(rec, req)
+			if rec.Code != http.StatusBadGateway || cacheStore.Size() != 0 {
+				t.Fatalf("status = %d, cache size = %d", rec.Code, cacheStore.Size())
+			}
+		})
+	}
+}
+
+func TestWebSocketFallbackRejectsInvalidBackendStatus(t *testing.T) {
+	for _, status := range []int32{-1, 0, 99, 100, 101, 103, 199, 1000} {
+		rec := httptest.NewRecorder()
+		writeHTTPResponse(rec, &pb.HTTPResponse{Status: status})
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status %d produced %d", status, rec.Code)
+		}
+	}
+}
+
+func TestWebSocketFallbackPreservesEdgeRequestID(t *testing.T) {
+	rec := httptest.NewRecorder()
+	rec.Header().Set("X-Request-ID", "edge-id")
+	writeHTTPResponse(rec, &pb.HTTPResponse{Status: http.StatusOK, Headers: map[string]string{"X-Request-Id": "backend-id"}})
+	if got := rec.Header().Get("X-Request-ID"); got != "edge-id" {
+		t.Fatalf("request ID = %q, want edge-id", got)
 	}
 }
 

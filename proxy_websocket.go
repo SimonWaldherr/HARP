@@ -103,11 +103,15 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, chosen *backendConn
 }
 
 func writeHTTPResponse(w http.ResponseWriter, resp *pb.HTTPResponse) {
+	requestID := w.Header().Get("X-Request-ID")
 	headers := filterInternalHTTPHeaders(pb.HTTPHeaderFromProto(resp.Headers, resp.HeaderValues))
 	appendVia(headers)
 	copyHTTPHeaders(w.Header(), headers)
+	if requestID != "" {
+		w.Header().Set("X-Request-ID", requestID)
+	}
 	status := int(resp.Status)
-	if status == 0 {
+	if status < 200 || status > 999 {
 		status = http.StatusBadGateway
 	}
 	w.WriteHeader(status)

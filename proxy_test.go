@@ -27,20 +27,20 @@ import (
 )
 
 func TestGetCacheKey(t *testing.T) {
-	headers := map[string]string{"Content-Type": "application/json"}
+	headers := http.Header{"Content-Type": {"application/json"}}
 
-	key1 := getCacheKey("GET", "/test", headers, "")
-	key2 := getCacheKey("GET", "/test", headers, "")
+	key1 := getCacheKey("GET", "example.com", "/test", headers, nil)
+	key2 := getCacheKey("GET", "example.com", "/test", headers, nil)
 	if key1 != key2 {
 		t.Errorf("same inputs should produce same cache key: %s != %s", key1, key2)
 	}
 
-	key3 := getCacheKey("POST", "/test", headers, "")
+	key3 := getCacheKey("POST", "example.com", "/test", headers, nil)
 	if key1 == key3 {
 		t.Errorf("different methods should produce different cache keys")
 	}
 
-	key4 := getCacheKey("GET", "/other", headers, "")
+	key4 := getCacheKey("GET", "example.com", "/other", headers, nil)
 	if key1 == key4 {
 		t.Errorf("different URLs should produce different cache keys")
 	}
@@ -155,17 +155,30 @@ func TestReadRequestBodyLimitsUnknownLength(t *testing.T) {
 	}
 }
 
-func TestReadRequestBodyAcceptsShortKnownLength(t *testing.T) {
+func TestReadRequestBodyRejectsShortKnownLength(t *testing.T) {
 	req := &http.Request{
 		Body:          io.NopCloser(strings.NewReader("short")),
 		ContentLength: 10,
 	}
-	body, err := readRequestBody(req, 20)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if _, err := readRequestBody(req, 20); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected unexpected EOF, got %v", err)
 	}
-	if string(body) != "short" {
-		t.Fatalf("body = %q", body)
+}
+
+func TestReadRequestBodyMaxInt64Limit(t *testing.T) {
+	req := &http.Request{Body: io.NopCloser(strings.NewReader("body")), ContentLength: -1}
+	body, err := readRequestBody(req, 1<<63-1)
+	if err != nil || string(body) != "body" {
+		t.Fatalf("body = %q, error = %v", body, err)
+	}
+}
+
+func TestReadRequestBodyRejectsMissingDeclaredBody(t *testing.T) {
+	for _, body := range []io.ReadCloser{nil, http.NoBody} {
+		req := &http.Request{Body: body, ContentLength: 1}
+		if _, err := readRequestBody(req, 10); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected unexpected EOF for missing body, got %v", err)
+		}
 	}
 }
 
@@ -573,68 +586,97 @@ func TestRateLimiterCleanup(t *testing.T) {
 }
 
 func TestGetCacheKeyDeterministic(t *testing.T) {
-	headers := map[string]string{"Accept": "text/html"}
-	key1 := getCacheKey("GET", "/page", headers, "body1")
-	key2 := getCacheKey("GET", "/page", headers, "body2")
+	headers := http.Header{"Accept": {"text/html"}}
+	key1 := getCacheKey("GET", "example.com", "/page", headers, []byte("body1"))
+	key2 := getCacheKey("GET", "example.com", "/page", headers, []byte("body2"))
 	if key1 == key2 {
 		t.Error("different body should produce different cache keys")
 	}
 
-	headersA := map[string]string{
-		"Accept":       "text/html",
-		"Content-Type": "application/json",
+	headersA := http.Header{
+		"Accept":       {"text/html"},
+		"Content-Type": {"application/json"},
 	}
-	headersB := map[string]string{
-		"Content-Type": "application/json",
-		"Accept":       "text/html",
+	headersB := http.Header{
+		"Content-Type": {"application/json"},
+		"Accept":       {"text/html"},
 	}
-	cacheKeyA := getCacheKey("GET", "/page", headersA, "body")
-	cacheKeyB := getCacheKey("GET", "/page", headersB, "body")
+	cacheKeyA := getCacheKey("GET", "example.com", "/page", headersA, []byte("body"))
+	cacheKeyB := getCacheKey("GET", "example.com", "/page", headersB, []byte("body"))
 	if cacheKeyA != cacheKeyB {
 		t.Errorf("header map insertion order should not affect cache key: %s != %s", cacheKeyA, cacheKeyB)
 	}
 }
 
-func TestGetCacheKeyIgnoresVolatileProxyHeaders(t *testing.T) {
-	base := map[string]string{
-		"Accept":            "application/json",
-		"X-Forwarded-Host":  "example.com",
-		"X-Forwarded-Proto": "https",
+func TestGetCacheKeyIncludesAllHeaderValues(t *testing.T) {
+	base := http.Header{"Accept": {"text/plain", "application/json"}}
+	key := getCacheKey("GET", "example.com", "/page", base, nil)
+	for _, headers := range []http.Header{
+		{"Accept": {"text/plain", "image/png"}},
+		{"Accept": {"application/json", "text/plain"}},
+		{"Accept": {"text/plain"}},
+		{"Accept": {"text/plain\x00application/json"}},
+		{"Accept": {"text/plain", "application/json"}, "X-Empty": nil},
+	} {
+		if got := getCacheKey("GET", "example.com", "/page", headers, nil); got == key {
+			t.Fatalf("different header values shared a key: %#v", headers)
+		}
 	}
-	withRequestMetadata := map[string]string{
-		"accept":            "application/json",
-		"x-forwarded-host":  "example.com",
-		"x-forwarded-proto": "https",
-		"X-Forwarded-For":   "203.0.113.10",
-		"Forwarded":         `for="203.0.113.10";proto="https";host="example.com"`,
-		"Via":               "1.1 harp",
-		"X-Request-ID":      "unique-request-id",
+	if got := getCacheKey("GET", "example.com", "/page", http.Header{"accept": base["Accept"]}, nil); got != key {
+		t.Fatal("header name casing changed the cache key")
+	}
+}
+
+func TestGetCacheKeyIgnoresVolatileProxyHeaders(t *testing.T) {
+	base := http.Header{
+		"Accept":            {"application/json"},
+		"X-Forwarded-Host":  {"example.com"},
+		"X-Forwarded-Proto": {"https"},
+	}
+	withRequestMetadata := http.Header{
+		"accept":            {"application/json"},
+		"x-forwarded-host":  {"example.com"},
+		"x-forwarded-proto": {"https"},
+		"X-Forwarded-For":   {"203.0.113.10"},
+		"Forwarded":         {`for="203.0.113.10";proto="https";host="example.com"`},
+		"Via":               {"1.1 harp"},
+		"X-Request-ID":      {"unique-request-id"},
 	}
 
-	if got, want := getCacheKey("GET", "/api", withRequestMetadata, ""), getCacheKey("GET", "/api", base, ""); got != want {
+	if got, want := getCacheKey("GET", "example.com", "/api", withRequestMetadata, nil), getCacheKey("GET", "example.com", "/api", base, nil); got != want {
 		t.Fatalf("volatile proxy headers changed cache key: got %s, want %s", got, want)
 	}
 
 	differentHost := maps.Clone(base)
-	differentHost["X-Forwarded-Host"] = "other.example.com"
-	if getCacheKey("GET", "/api", differentHost, "") == getCacheKey("GET", "/api", base, "") {
+	differentHost["X-Forwarded-Host"] = []string{"other.example.com"}
+	if getCacheKey("GET", "example.com", "/api", differentHost, nil) == getCacheKey("GET", "example.com", "/api", base, nil) {
 		t.Fatal("representation-affecting forwarded host must remain part of the cache key")
 	}
 }
 
 func BenchmarkGetCacheKey(b *testing.B) {
-	headers := map[string]string{
-		"Accept":            "application/json",
-		"Accept-Encoding":   "gzip, br",
-		"Authorization":     "Bearer token",
-		"X-Forwarded-Host":  "example.com",
-		"X-Forwarded-Proto": "https",
-		"X-Forwarded-For":   "203.0.113.10",
-		"X-Request-ID":      "request-id",
+	headers := http.Header{
+		"Accept":            {"application/json"},
+		"Accept-Encoding":   {"gzip, br"},
+		"Authorization":     {"Bearer token"},
+		"X-Forwarded-Host":  {"example.com"},
+		"X-Forwarded-Proto": {"https"},
+		"X-Forwarded-For":   {"203.0.113.10"},
+		"X-Request-ID":      {"request-id"},
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = getCacheKey(http.MethodGet, "/api/items?page=1", headers, "")
+		_ = getCacheKey(http.MethodGet, "example.com", "/api/items?page=1", headers, nil)
+	}
+}
+
+func BenchmarkGetCacheKeyWithBody(b *testing.B) {
+	headers := http.Header{"Accept": {"text/plain"}}
+	body := bytes.Repeat([]byte("x"), 64<<10)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for b.Loop() {
+		_ = getCacheKey(http.MethodGet, "example.com", "/api", headers, body)
 	}
 }
 

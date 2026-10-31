@@ -58,7 +58,7 @@ HARP allows your internal servers (or devices like Raspberry Pis) to securely ex
 - **Per-route authentication** with regex matching and secret keys
 - **Optional Ed25519 node identities** with challenge-response, tags, publication grants, one-time enrollment and live revocation — see [Identity and relay failover](docs/IDENTITY.md)
 - **Verified gRPC TLS/mTLS and optional fallback relays**, preserving shared-key clients and configurations
-- **In-memory and disk-based caching** with configurable TTL; the bounded memory cache evicts the earliest-expiring entry using an indexed expiry heap
+- **In-memory and disk-based caching** with configurable TTL; the bounded memory cache evicts the earliest-expiring entry — see [Caching](docs/PRODUCTION.md#caching)
 - **HEAD-aware caching** — HEAD reuses cached GET metadata without transferring the response body
 - **Rate limiting** per client IP with automatic memory cleanup
 - **Request body size limits** with early rejection for known oversized POST/PUT/PATCH payloads
