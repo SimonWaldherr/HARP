@@ -16,12 +16,12 @@ type streamingResponseWriter struct {
 	code        int
 	wroteHeader bool
 	sentHeaders bool
-	send        func(statusCode int, headers http.Header, body string, end bool) error
+	send        func(statusCode int, headers http.Header, trailers http.Header, body string, end bool) error
 	sendErr     error
 	mu          sync.Mutex
 }
 
-func newStreamingResponseWriter(send func(statusCode int, headers http.Header, body string, end bool) error) *streamingResponseWriter {
+func newStreamingResponseWriter(send func(statusCode int, headers http.Header, trailers http.Header, body string, end bool) error) *streamingResponseWriter {
 	return &streamingResponseWriter{
 		headers: make(http.Header),
 		code:    http.StatusOK,
@@ -54,13 +54,13 @@ func (w *streamingResponseWriter) Write(b []byte) (int, error) {
 	}
 	headers := http.Header(nil)
 	if !w.sentHeaders {
-		headers = w.headers.Clone()
+		headers, _ = responseHeadersAndTrailers(w.headers)
 		w.sentHeaders = true
 	}
 	if !w.wroteHeader {
 		w.wroteHeader = true
 	}
-	w.sendErr = w.send(w.code, headers, string(b), false)
+	w.sendErr = w.send(w.code, headers, nil, string(b), false)
 	if w.sendErr != nil {
 		return 0, w.sendErr
 	}
@@ -73,10 +73,10 @@ func (w *streamingResponseWriter) Flush() {
 	if w.sendErr != nil || w.sentHeaders {
 		return
 	}
-	headers := w.headers.Clone()
+	headers, _ := responseHeadersAndTrailers(w.headers)
 	w.wroteHeader = true
 	w.sentHeaders = true
-	w.sendErr = w.send(w.code, headers, "", false)
+	w.sendErr = w.send(w.code, headers, nil, "", false)
 }
 
 func (w *streamingResponseWriter) Close() error {
@@ -87,10 +87,11 @@ func (w *streamingResponseWriter) Close() error {
 	}
 	headers := http.Header(nil)
 	if !w.sentHeaders {
-		headers = w.headers.Clone()
+		headers, _ = responseHeadersAndTrailers(w.headers)
 		w.sentHeaders = true
 	}
 	w.wroteHeader = true
-	w.sendErr = w.send(w.code, headers, "", true)
+	_, trailers := responseHeadersAndTrailers(w.headers)
+	w.sendErr = w.send(w.code, headers, trailers, "", true)
 	return w.sendErr
 }

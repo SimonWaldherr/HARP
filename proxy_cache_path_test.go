@@ -24,7 +24,7 @@ func (s *cachePathBackendStream) Send(msg *pb.ServerMessage) error {
 	if !ok {
 		return fmt.Errorf("request was not registered before sending")
 	}
-	ch <- s.response
+	ch.ch <- s.response
 	return nil
 }
 
@@ -303,6 +303,8 @@ func TestHTTPHandlerDoesNotCachePrivateResponses(t *testing.T) {
 		"invalid-public":     {Status: 200, Headers: map[string]string{"Cache-Control": "public=private"}},
 		"vary-star":          {Status: 200, Headers: map[string]string{"Vary": "*"}},
 		"vary-client-ip":     {Status: 200, Headers: map[string]string{"Vary": "X-Forwarded-For"}},
+		"vary-traceparent":   {Status: 200, Headers: map[string]string{"Vary": "traceparent"}},
+		"vary-tracestate":    {Status: 200, Headers: map[string]string{"Vary": "tracestate"}},
 		"partial":            {Status: http.StatusPartialContent},
 		"server-error":       {Status: http.StatusBadGateway},
 		"repeated":           {Status: 200, HeaderValues: []*pb.HTTPHeader{{Name: "Cache-Control", Values: []string{"public", "no-store"}}}},

@@ -7,6 +7,7 @@ package harpserver
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"sync"
@@ -14,6 +15,11 @@ import (
 	"unicode/utf8"
 
 	pb "github.com/SimonWaldherr/HARP/harp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 )
 
@@ -161,10 +167,12 @@ func (h *RemoteHelper) serveConnection(ctx context.Context, conn *grpc.ClientCon
 	}
 
 	reg := &pb.Registration{
-		Name:   h.Name,
-		Domain: h.Domain,
-		Key:    h.Key,
-		Routes: protoRoutes,
+		Name:                     h.Name,
+		Domain:                   h.Domain,
+		Key:                      h.Key,
+		Routes:                   protoRoutes,
+		SupportsHttpTrailers:     true,
+		SupportsStreamingUploads: true,
 	}
 	result, err := registerServices(stream, reg, h.Identity, h.Registration)
 	if err != nil {
@@ -180,10 +188,16 @@ func (h *RemoteHelper) serveConnection(ctx context.Context, conn *grpc.ClientCon
 		routeMap[r.Path] = r
 	}
 	var sendMu sync.Mutex
+	uploads := newUploadManager(ctx, func(control *pb.HTTPUploadControl) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		return stream.Send(&pb.ClientMessage{Payload: &pb.ClientMessage_HttpUploadControl{HttpUploadControl: control}})
+	})
+	defer uploads.close()
 	lease := startLeaseSession(ctx, cancel, stream, &sendMu, result, h.Registration)
 	defer lease.close()
 	workers := newRequestWorkers(ctx, workerCount, workerCapacity, func(req *pb.HTTPRequest) {
-		h.handleRequest(stream, req, routeMap, &sendMu)
+		h.handleRequest(stream, req, routeMap, &sendMu, uploads)
 	})
 	defer func() { cancel(); workers.close() }()
 
@@ -198,11 +212,21 @@ func (h *RemoteHelper) serveConnection(ctx context.Context, conn *grpc.ClientCon
 			}
 			continue
 		}
+		if frame := msg.GetHttpUpload(); frame != nil {
+			uploads.deliver(frame)
+			continue
+		}
 		reqProto := msg.GetHttpRequest()
 		if reqProto == nil {
 			continue
 		}
+		if reqProto.StreamingBody && uploads.register(reqProto.RequestId) == nil {
+			return time.Since(registeredAt), fmt.Errorf("duplicate upload request ID")
+		}
 		if !workers.dispatch(reqProto) {
+			if reader := uploads.get(reqProto.RequestId); reader != nil {
+				_ = reader.Close()
+			}
 			if err := rejectWorkerRequest(stream, reqProto, &sendMu); err != nil {
 				return time.Since(registeredAt), err
 			}
@@ -217,13 +241,36 @@ func (h *RemoteHelper) handleRequest(
 	reqProto *pb.HTTPRequest,
 	routeMap map[string]HelperRoute,
 	sendMu *sync.Mutex,
+	uploadManagers ...*uploadManager,
 ) {
 	req, err := convertProtoToHTTPRequest(reqProto)
 	if err != nil {
 		log.Printf("RemoteHelper %s: error converting request: %v", h.Name, err)
 		return
 	}
-	req = req.WithContext(stream.Context())
+	if reqProto.StreamingBody {
+		if len(uploadManagers) == 0 {
+			return
+		}
+		reader := uploadManagers[0].get(reqProto.RequestId)
+		if reader == nil {
+			return
+		}
+		reader.declareTrailers(reqProto.Trailers)
+		req.Body, req.Trailer, req.ContentLength = reader, reader.trailers, reqProto.ContentLength
+		if len(req.Trailer) > 0 {
+			req.ContentLength = -1
+		}
+		req.GetBody = nil
+		defer reader.Close()
+	}
+	ctx := propagation.TraceContext{}.Extract(stream.Context(), propagation.HeaderCarrier(req.Header))
+	ctx, span := otel.Tracer("github.com/SimonWaldherr/HARP/harpserver").Start(ctx, "HARP "+req.Method, trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attribute.String("http.request.method", req.Method)))
+	defer span.End()
+	req = req.WithContext(ctx)
+	if span.SpanContext().IsValid() {
+		propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
+	}
 	requestStart := time.Unix(0, reqProto.Timestamp)
 
 	// Find the longest matching path prefix.
@@ -251,6 +298,7 @@ func (h *RemoteHelper) handleRequest(
 			return h.sendResponse(stream, reqProto, requestStart, statusCode, headers, body, sendMu)
 		})
 		if err != nil {
+			span.SetStatus(codes.Error, "stream handler error")
 			log.Printf("RemoteHelper %s: stream handler error: %v", h.Name, err)
 			_ = h.sendResponse(stream, reqProto, requestStart, http.StatusBadGateway, map[string]string{
 				"Content-Type":     "text/plain",
@@ -270,6 +318,10 @@ func (h *RemoteHelper) handleRequest(
 		statusCode = http.StatusNotFound
 		headers = map[string]string{"Content-Type": "text/plain"}
 		body = "no handler registered for " + req.URL.Path
+	}
+	span.SetAttributes(attribute.Int("http.response.status_code", statusCode))
+	if statusCode >= 500 {
+		span.SetStatus(codes.Error, "backend handler error")
 	}
 	returnHeaders := headers
 	if returnHeaders == nil {

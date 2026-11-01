@@ -87,13 +87,49 @@ protobuf rejects invalid UTF-8 in strings. Update both proxy and backend for
 binary transfers; old peers that only read the string field cannot receive
 arbitrary binary data. No protobuf schema change is required for this extension.
 
-Requests and non-streaming responses are still buffered and subject to HARP's
-request limits and gRPC message-size limits. Streaming responses use small
-chunks, but this does not add streaming uploads. HTTP trailers and native gRPC
-RPC semantics are not carried by the HTTP bridge; `h2c` denotes the upstream
+Requests are buffered by default. With `enableStreamingUploads: true`, eligible
+request bodies are forwarded in 32-KiB chunks when the backend advertises upload
+support and the HTTP response writer supports read deadlines. GET, HEAD, QUERY,
+WebSocket requests, unsupported writers, and older backends retain buffering.
+The proxy enforces `maxRequestBodySize` throughout the upload and applies the
+configured request timeout as a read deadline. Streaming uploads are not cached
+or retried. The backend may process partial content before the proxy discovers a
+truncated or oversized body; enable this only for handlers designed to discard
+partial work on read errors. Early backend responses stop the upload. HTTP/2 and
+HTTP/3 trailers that were not announced before the body are rejected on the
+streaming path, because an upstream may already have sent its request headers.
+For operations that must commit only complete uploads, keep buffering enabled or
+have the backend stage data and commit it only after a successful end of body.
+
+Non-streaming responses remain buffered and subject to gRPC message-size limits.
+HTTP request and response trailers are carried across the bridge by updated
+proxy and backend peers, including streaming responses. Trailer-bearing requests
+and responses bypass the cache. Updated
+proxies reject request trailers if the selected backend did not advertise
+support. An older proxy can silently discard request or response trailers, so
+upgrade the proxy and both endpoints before relying on trailer-based integrity
+checks. When releasing the modules independently, publish a `harp` module
+version containing these protocol fields and update the `harpserver` module's
+dependency before publishing it; a local workspace replacement is not used by
+downstream module consumers. Native gRPC RPC semantics are not carried by the
+HTTP bridge; `h2c` denotes the upstream
 HTTP transport and `protobuf` denotes a payload MIME type. For native gRPC,
 SSH, database wire protocols, or other TCP services, use the existing
 [private TCP tunnels](PRIVATE_TUNNELS.md). UDP protocols are not supported.
+
+End-to-end headers and trailers such as `Content-Digest` are forwarded, but HARP
+does not validate or generate their values. HTTP Message Signatures can also
+fail verification if they cover fields changed by a proxy, such as `Host` or
+`Forwarded`; configure the endpoints' signature policy with those changes in
+mind.
+
+Response chunks are buffered per request; an additional queue of up to 32 frames
+and 8 MiB is created only when a stream temporarily outpaces its client. If a
+client falls behind and fills either queue limit, HARP aborts that response rather than blocking the shared backend
+receiver. A partially sent HTTP response is terminated; clients should treat it
+as incomplete. A full WebSocket buffer closes that tunnel. Write failures also
+end the handler promptly. Responses do not currently have per-request flow
+control, so sustained bursts can trigger this limit even for active clients.
 
 ## Example
 

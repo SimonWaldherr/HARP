@@ -14,6 +14,11 @@ import (
 	"time"
 
 	pb "github.com/SimonWaldherr/HARP/harp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 )
@@ -113,7 +118,16 @@ func newServiceHandler(svc ServiceConfig, shared *http.Transport) (http.Handler,
 				}
 			}
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			span := trace.SpanFromContext(resp.Request.Context())
+			span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
+			if resp.StatusCode >= 400 {
+				span.SetStatus(codes.Error, "upstream response error")
+			}
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			trace.SpanFromContext(r.Context()).SetStatus(codes.Error, "upstream request failed")
 			log.Printf("[%s] Upstream request failed: %v", svc.Name, err)
 			http.Error(w, "upstream request failed", http.StatusBadGateway)
 		},
@@ -141,6 +155,12 @@ func newServiceHandler(svc ServiceConfig, shared *http.Transport) (http.Handler,
 			ctx, cancel := context.WithTimeout(r.Context(), timeout)
 			defer cancel()
 			r = r.WithContext(ctx)
+		}
+		ctx, span := otel.Tracer("github.com/SimonWaldherr/HARP/gateway").Start(r.Context(), "HTTP "+r.Method, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attribute.String("http.request.method", r.Method)))
+		defer span.End()
+		r = r.Clone(ctx)
+		if span.SpanContext().IsValid() {
+			propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(r.Header))
 		}
 		proxy.ServeHTTP(w, r)
 	}), nil

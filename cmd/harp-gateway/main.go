@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/SimonWaldherr/HARP/harpserver"
+	"github.com/SimonWaldherr/HARP/internal/telemetry"
 )
 
 // GatewayConfig is the top-level configuration for the gateway agent.
@@ -78,6 +79,10 @@ type ServiceConfig struct {
 func main() {
 	configPath := flag.String("config", "gateway.json", "Path to gateway configuration file")
 	flag.Parse()
+	shutdownTracing, err := telemetry.Setup(context.Background(), "harp-gateway")
+	if err != nil {
+		log.Fatalf("Configure tracing: %v", err)
+	}
 
 	data, err := os.ReadFile(*configPath)
 	if err != nil {
@@ -153,7 +158,15 @@ func main() {
 	}
 
 	log.Printf("harp-gateway %q connecting to %s with %d service(s)...", cfg.Name, cfg.ProxyURL, len(cfg.Services))
-	log.Fatal(helper.ListenAndServeHarp())
+	err = helper.ListenAndServeHarp()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if shutdownErr := shutdownTracing(ctx); shutdownErr != nil {
+		log.Printf("Trace shutdown: %v", shutdownErr)
+	}
+	cancel()
+	if err != nil {
+		log.Fatal(err)
+	}
 }
 
 func newUpstreamTransport(cfg GatewayConfig) *http.Transport {

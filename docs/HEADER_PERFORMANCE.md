@@ -95,3 +95,23 @@ make test-race-all
 Regression tests cover mixed-case duplicate names, empty headers, repeated
 cookies, append isolation, transport-header removal, and concurrent response
 writes without mutating the wire message or cached values.
+
+## Forwarded-header prefix checks
+
+On an Apple M2 Max with Go 1.27.3, two 200 ms runs of the in-process
+`BenchmarkHTTPHandlerForwarded` measured 104 to 102 allocations per GET and
+108 to 106 per 64-KiB UTF-8 POST after replacing lowercase copies in the
+untrusted forwarding-header prefix check. The same change includes a lazily
+allocated burst queue for streaming responses. GET allocated approximately
+8,238–8,244 before and 8,230–8,235 bytes per operation afterward. These short
+microbenchmarks do not establish a production latency or throughput change.
+
+## Buffered backend responses
+
+For responses without trailers, the backend now reads the recorder's headers
+directly while building the wire message. Trailer-bearing responses still use a
+separate map. On the same machine with Go 1.27.3, three 300 ms runs of
+`BenchmarkBackendBufferedResponse` with a 1-KiB body measured 39 to 35
+allocations and 5,029 to 4,548 bytes per operation in the serial case. The
+benchmark is in-process and excludes network transport; timings varied across
+runs, so these measurements should not be treated as production latency.

@@ -16,8 +16,10 @@ import (
 const websocketTunnelBufferSize = 64
 
 type proxyWebSocketTunnel struct {
-	ch   chan *pb.WebSocketData
-	done chan struct{}
+	ch           chan *pb.WebSocketData
+	done         chan struct{}
+	overflow     chan struct{}
+	overflowOnce sync.Once
 }
 
 func isWebSocketUpgrade(r *http.Request) bool {
@@ -46,14 +48,17 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, chosen *backendConn
 	reqID := uuid.New().String()
 	respCh := make(chan *pb.HTTPResponse, 1)
 	wsTunnel := &proxyWebSocketTunnel{
-		ch:   make(chan *pb.WebSocketData, websocketTunnelBufferSize),
-		done: make(chan struct{}),
+		ch:       make(chan *pb.WebSocketData, websocketTunnelBufferSize),
+		done:     make(chan struct{}),
+		overflow: make(chan struct{}),
 	}
 
-	pendingResponses.Set(reqID, respCh)
+	pending := &pendingHTTPResponse{ch: respCh, done: make(chan struct{})}
+	pendingResponses.Set(reqID, pending)
 	pendingWebSockets.Set(reqID, wsTunnel)
 	defer func() {
 		pendingResponses.Delete(reqID)
+		close(pending.done)
 		pendingWebSockets.Delete(reqID)
 		close(wsTunnel.done)
 	}()
@@ -80,6 +85,9 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, chosen *backendConn
 	defer timer.Stop()
 
 	select {
+	case <-wsTunnel.overflow:
+		http.Error(w, "WebSocket buffer full", http.StatusBadGateway)
+		_ = sendWebSocketClose(chosen, reqID)
 	case resp := <-respCh:
 		writeHTTPResponse(w, resp)
 		return
@@ -129,6 +137,16 @@ func tunnelWebSocket(
 	wsTunnel *proxyWebSocketTunnel,
 ) {
 	defer conn.Close()
+	// Closing the connection also interrupts a write blocked on a slow client.
+	stopOverflowWatch := make(chan struct{})
+	defer close(stopOverflowWatch)
+	go func() {
+		select {
+		case <-wsTunnel.overflow:
+			conn.Close()
+		case <-stopOverflowWatch:
+		}
+	}()
 
 	var closeOnce sync.Once
 	closeBackend := func() {
@@ -206,6 +224,7 @@ func tunnelWebSocket(
 	select {
 	case <-done:
 	case <-readDone:
+	case <-wsTunnel.overflow:
 	}
 }
 

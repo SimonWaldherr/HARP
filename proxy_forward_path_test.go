@@ -33,7 +33,7 @@ func TestHopByHopHeaderNames(t *testing.T) {
 }
 
 func TestHTTPHandlerForwardedRequestBodies(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
+	for _, method := range []string{http.MethodGet, methodQuery, http.MethodPost} {
 		for _, enabled := range []bool{false, true} {
 			for _, payload := range [][]byte{nil, []byte("Grüße"), {0, 255, 128, 1}} {
 				t.Run(fmt.Sprintf("%s/cache=%v/body=%x", method, enabled, payload), func(t *testing.T) {
@@ -55,13 +55,13 @@ func TestHTTPHandlerForwardedRequestBodies(t *testing.T) {
 					if !body.closed {
 						t.Fatal("request body was not closed")
 					}
-					if enabled && method == http.MethodGet {
-						// A GET body remains part of the cache key.
+					if enabled && (method == http.MethodGet || method == methodQuery) {
+						// Cache keys distinguish request bodies.
 						conn.stream = nil
 						req.Body = io.NopCloser(bytes.NewReader(payload))
 						httpHandler(httptest.NewRecorder(), req)
 						if metrics.CacheHits.Value() != 1 {
-							t.Fatal("repeated GET body did not hit the cache")
+							t.Fatal("repeated request body did not hit the cache")
 						}
 						conn.stream = stream
 						differentBody := append(bytes.Clone(payload), 'x')
@@ -69,12 +69,73 @@ func TestHTTPHandlerForwardedRequestBodies(t *testing.T) {
 						req.ContentLength = int64(len(differentBody))
 						httpHandler(httptest.NewRecorder(), req)
 						if metrics.CacheMisses.Value() != 2 || !bytes.Equal(stream.request.BodyBytes, differentBody) {
-							t.Fatal("different GET body reused the cached response")
+							t.Fatal("different request body reused the cached response")
 						}
 					}
 				})
 			}
 		}
+	}
+}
+
+func TestQueryCacheSeparatesMetadataAndMethods(t *testing.T) {
+	req, conn := setupCachedRequest(t, methodQuery)
+	cacheStore.Clear()
+	stream := &cachePathBackendStream{response: &pb.HTTPResponse{Status: 200, Body: "query result"}}
+	conn.stream = stream
+	send := func(method, contentType, control string) *httptest.ResponseRecorder {
+		t.Helper()
+		req.Method = method
+		req.Header.Set("Content-Type", contentType)
+		if control == "" {
+			req.Header.Del("Cache-Control")
+		} else {
+			req.Header.Set("Cache-Control", control)
+		}
+		req.Body = io.NopCloser(strings.NewReader("same content"))
+		req.ContentLength = int64(len("same content"))
+		rec := httptest.NewRecorder()
+		httpHandler(rec, req)
+		return rec
+	}
+	if rec := send(methodQuery, "application/json", ""); rec.Code != 200 || stream.request.Method != methodQuery {
+		t.Fatalf("QUERY forwarding failed: status %d", rec.Code)
+	}
+	if rec := send(methodQuery, "application/json", "only-if-cached"); rec.Code != 200 || rec.Body.String() != "query result" {
+		t.Fatalf("QUERY cache hit failed: %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := send(methodQuery, "application/sql", "only-if-cached"); rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("different content metadata hit cache: %d", rec.Code)
+	}
+	if rec := send(http.MethodGet, "application/json", "only-if-cached"); rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("GET reused QUERY entry: %d", rec.Code)
+	}
+	if rec := send(methodQuery, "application/sql", ""); rec.Code != 200 || metrics.CacheMisses.Value() != 4 || metrics.CacheHits.Value() != 1 {
+		t.Fatalf("QUERY metadata miss failed: status %d, misses %d, hits %d", rec.Code, metrics.CacheMisses.Value(), metrics.CacheHits.Value())
+	}
+}
+
+type failingQueryStream struct{ pb.HarpService_ProxyServer }
+
+func (s *failingQueryStream) Send(*pb.ServerMessage) error { return fmt.Errorf("stream unavailable") }
+
+func TestQueryRetriesOnAnotherBackend(t *testing.T) {
+	req, first := setupCachedRequest(t, methodQuery)
+	config.EnableCache = false
+	config.LoadBalancingStrategy = loadBalancingFirst
+	req.Body = io.NopCloser(strings.NewReader("query body"))
+	req.ContentLength = int64(len("query body"))
+	first.stream = &failingQueryStream{}
+	stream := &cachePathBackendStream{response: &pb.HTTPResponse{Status: 200, Body: "result"}}
+	second := &backendConn{stream: stream}
+	backendIndex[0].conns = append(backendIndex[0].conns, second)
+	rec := httptest.NewRecorder()
+	httpHandler(rec, req)
+	if rec.Code != 200 || rec.Body.String() != "result" || stream.request == nil || stream.request.Method != methodQuery || string(stream.request.BodyBytes) != "query body" {
+		t.Fatalf("QUERY retry failed: status %d, body %q, request %v", rec.Code, rec.Body.String(), stream.request)
+	}
+	if !first.failed.Load() || first.inflight.Load() != 0 || second.inflight.Load() != 0 {
+		t.Fatal("retry did not release backend reservations")
 	}
 }
 

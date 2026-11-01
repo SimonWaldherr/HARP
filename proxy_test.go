@@ -47,6 +47,9 @@ func TestGetCacheKey(t *testing.T) {
 }
 
 func TestCacheLookupMethod(t *testing.T) {
+	if method, ok := cacheLookupMethod(methodQuery); !ok || method != methodQuery {
+		t.Fatalf("QUERY cache method = %q, %v", method, ok)
+	}
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		cacheMethod, ok := cacheLookupMethod(method)
 		if !ok || cacheMethod != http.MethodGet {
@@ -202,8 +205,8 @@ func TestCORSPreflightBypassesFullRequestSemaphore(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("preflight status = %d, want 204", rec.Code)
 	}
-	if methods := rec.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(methods, http.MethodHead) {
-		t.Fatalf("HEAD missing from allowed methods: %q", methods)
+	if methods := rec.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(methods, http.MethodHead) || !strings.Contains(methods, methodQuery) {
+		t.Fatalf("HEAD or QUERY missing from allowed methods: %q", methods)
 	}
 	if got := metrics.RequestsTotal.Value(); got != 1 {
 		t.Fatalf("request count = %d, want 1", got)
@@ -1054,7 +1057,7 @@ func TestDeliverPendingResponseDoesNotBlockWhenChannelFull(t *testing.T) {
 	ch <- &pb.HTTPResponse{RequestId: "first"}
 
 	start := time.Now()
-	ok := deliverPendingResponse(context.Background(), &pb.HTTPResponse{RequestId: "second"}, ch)
+	ok := deliverPendingResponse(context.Background(), &pb.HTTPResponse{RequestId: "second"}, &pendingHTTPResponse{ch: ch})
 	if ok {
 		t.Fatal("expected full response channel delivery to fail")
 	}
@@ -1098,23 +1101,18 @@ func TestIsWebSocketUpgrade(t *testing.T) {
 	}
 }
 
-func TestDeliverPendingResponseStreamsUseBackpressure(t *testing.T) {
-	ch := make(chan *pb.HTTPResponse)
+func TestDeliverPendingResponseStreamsAreDelivered(t *testing.T) {
+	ch := make(chan *pb.HTTPResponse, 1)
 	resp := &pb.HTTPResponse{
 		RequestId: "stream-1",
 		Headers:   map[string]string{pb.StreamHeader: "1"},
 	}
-	done := make(chan bool, 1)
-
-	go func() {
-		done <- deliverPendingResponse(context.Background(), resp, ch)
-	}()
-
+	ok := deliverPendingResponse(context.Background(), resp, &pendingHTTPResponse{ch: ch})
 	got := <-ch
 	if got != resp {
 		t.Fatal("expected streamed response to be delivered")
 	}
-	if ok := <-done; !ok {
+	if !ok {
 		t.Fatal("expected streamed response delivery to succeed")
 	}
 }
@@ -1123,7 +1121,7 @@ func TestDeliverPendingResponseDropsFullNonStreamChannel(t *testing.T) {
 	ch := make(chan *pb.HTTPResponse, 1)
 	ch <- &pb.HTTPResponse{RequestId: "existing"}
 
-	ok := deliverPendingResponse(context.Background(), &pb.HTTPResponse{RequestId: "non-stream"}, ch)
+	ok := deliverPendingResponse(context.Background(), &pb.HTTPResponse{RequestId: "non-stream"}, &pendingHTTPResponse{ch: ch})
 	if ok {
 		t.Fatal("expected non-stream response delivery to fail when channel is full")
 	}
@@ -1370,6 +1368,7 @@ func TestReadyzReportsUnavailableBeforeStartup(t *testing.T) {
 }
 
 func TestForwardedRequestHeadersStripHopByHopAndAddProxyHeaders(t *testing.T) {
+	trustForwardingPeerForTest(t, "203.0.113.7/32")
 	req := httptest.NewRequest(http.MethodGet, "https://public.example.test/app", nil)
 	req.Host = "public.example.test"
 	req.RemoteAddr = "203.0.113.7:54321"
@@ -1425,6 +1424,7 @@ func TestForwardedRequestHeadersStripHopByHopAndAddProxyHeaders(t *testing.T) {
 }
 
 func TestForwardedRequestHeadersPreserveExistingForwardedDefaults(t *testing.T) {
+	trustForwardingPeerForTest(t, "203.0.113.9/32")
 	req := httptest.NewRequest(http.MethodGet, "http://internal.example.test/app", nil)
 	req.Host = "public.example.test"
 	req.RemoteAddr = "203.0.113.9:1234"
@@ -1969,7 +1969,7 @@ func TestValidateConfigRejectsUnknownCompatibilityMode(t *testing.T) {
 }
 
 func TestIdempotentMethod(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodTrace} {
+	for _, method := range []string{http.MethodGet, http.MethodHead, methodQuery, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodTrace} {
 		if !isIdempotentMethod(method) {
 			t.Errorf("%s should be retryable", method)
 		}

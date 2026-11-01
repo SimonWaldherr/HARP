@@ -4,6 +4,8 @@ package harpserver
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -12,6 +14,11 @@ import (
 	"time"
 
 	pb "github.com/SimonWaldherr/HARP/harp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 )
 
@@ -129,10 +136,12 @@ func (s *BackendServer) serveConnection(ctx context.Context, conn *grpc.ClientCo
 	}
 
 	reg := &pb.Registration{
-		Name:   s.Name,
-		Domain: s.Domain,
-		Key:    s.Key,
-		Routes: protoRoutes,
+		Name:                     s.Name,
+		Domain:                   s.Domain,
+		Key:                      s.Key,
+		Routes:                   protoRoutes,
+		SupportsHttpTrailers:     true,
+		SupportsStreamingUploads: true,
 	}
 	result, err := registerServices(stream, reg, s.Identity, s.Registration)
 	if err != nil {
@@ -143,12 +152,18 @@ func (s *BackendServer) serveConnection(ctx context.Context, conn *grpc.ClientCo
 	log.Printf("Backend %s registered with %d route(s)", s.Name, len(reg.Routes))
 
 	var sendMu sync.Mutex
+	uploads := newUploadManager(ctx, func(control *pb.HTTPUploadControl) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		return stream.Send(&pb.ClientMessage{Payload: &pb.ClientMessage_HttpUploadControl{HttpUploadControl: control}})
+	})
+	defer uploads.close()
 	lease := startLeaseSession(ctx, cancel, stream, &sendMu, result, s.Registration)
 	defer lease.close()
 	wsTunnels := make(map[string]*webSocketTunnel)
 	var wsMu sync.RWMutex
 	workers := newRequestWorkers(ctx, workerCount, workerCapacity, func(req *pb.HTTPRequest) {
-		s.handleRequest(stream, req, routeMap, &sendMu, wsTunnels, &wsMu)
+		s.handleRequest(stream, req, routeMap, &sendMu, wsTunnels, &wsMu, uploads)
 	})
 	defer func() { cancel(); workers.close() }()
 
@@ -162,6 +177,10 @@ func (s *BackendServer) serveConnection(ctx context.Context, conn *grpc.ClientCo
 			if err := lease.acknowledge(renewal); err != nil {
 				return time.Since(registeredAt), err
 			}
+			continue
+		}
+		if frame := msg.GetHttpUpload(); frame != nil {
+			uploads.deliver(frame)
 			continue
 		}
 		if wsData := msg.GetWebsocketData(); wsData != nil {
@@ -180,8 +199,14 @@ func (s *BackendServer) serveConnection(ctx context.Context, conn *grpc.ClientCo
 		if reqProto == nil {
 			continue
 		}
+		if reqProto.StreamingBody && uploads.register(reqProto.RequestId) == nil {
+			return time.Since(registeredAt), errors.New("duplicate upload request ID")
+		}
 		log.Printf("Backend %s received request for %s", s.Name, reqProto.Url)
 		if !workers.dispatch(reqProto) {
+			if reader := uploads.get(reqProto.RequestId); reader != nil {
+				_ = reader.Close()
+			}
 			if err := rejectWorkerRequest(stream, reqProto, &sendMu); err != nil {
 				return time.Since(registeredAt), err
 			}
@@ -196,6 +221,7 @@ func (s *BackendServer) handleRequest(
 	sendMu *sync.Mutex,
 	wsTunnels map[string]*webSocketTunnel,
 	wsMu *sync.RWMutex,
+	uploadManagers ...*uploadManager,
 ) {
 	// Convert proto HTTPRequest to http.Request.
 	req, err := convertProtoToHTTPRequest(reqProto)
@@ -203,7 +229,29 @@ func (s *BackendServer) handleRequest(
 		log.Printf("Error converting request: %v", err)
 		return
 	}
-	req = req.WithContext(stream.Context())
+	if reqProto.StreamingBody {
+		if len(uploadManagers) == 0 {
+			return
+		}
+		reader := uploadManagers[0].get(reqProto.RequestId)
+		if reader == nil {
+			return
+		}
+		reader.declareTrailers(reqProto.Trailers)
+		req.Body, req.Trailer, req.ContentLength = reader, reader.trailers, reqProto.ContentLength
+		if len(req.Trailer) > 0 {
+			req.ContentLength = -1
+		}
+		req.GetBody = nil
+		defer reader.Close()
+	}
+	ctx := propagation.TraceContext{}.Extract(stream.Context(), propagation.HeaderCarrier(req.Header))
+	ctx, span := otel.Tracer("github.com/SimonWaldherr/HARP/harpserver").Start(ctx, "HARP "+req.Method, trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attribute.String("http.request.method", req.Method)))
+	defer span.End()
+	req = req.WithContext(ctx)
+	if span.SpanContext().IsValid() {
+		propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
+	}
 
 	// Dispatch to the best-matching handler (longest prefix wins).
 	route := RouteConfig{
@@ -240,12 +288,18 @@ func (s *BackendServer) handleRequest(
 	} else {
 		recorder.WriteHeader(http.StatusNotFound)
 	}
+	span.SetAttributes(attribute.Int("http.response.status_code", recorder.code))
+	if recorder.code >= 500 {
+		span.SetStatus(codes.Error, "backend handler error")
+	}
 
 	// Build HTTPResponse proto.
+	responseHeaders, trailers := bufferedResponseHeaders(recorder.HeaderMap)
 	respProto := &pb.HTTPResponse{
 		Status:       int32(recorder.code),
-		Headers:      headerToMap(recorder.HeaderMap),
-		HeaderValues: pb.HeaderValuesFromHTTP(recorder.HeaderMap),
+		Headers:      headerToMap(responseHeaders),
+		HeaderValues: pb.HeaderValuesFromHTTP(responseHeaders),
+		Trailers:     pb.HeaderValuesFromHTTP(trailers),
 		Body:         pb.BodyStringForLegacy(recorder.Body.Bytes()),
 		BodyBytes:    append([]byte(nil), recorder.Body.Bytes()...),
 		RequestId:    reqProto.RequestId,
@@ -285,7 +339,7 @@ func (s *BackendServer) handleStreamingRequest(
 	sendMu *sync.Mutex,
 ) {
 	requestStart := time.Unix(0, reqProto.Timestamp)
-	send := func(statusCode int, headers http.Header, body string, end bool) error {
+	send := func(statusCode int, headers http.Header, trailers http.Header, body string, end bool) error {
 		if headers == nil {
 			headers = make(http.Header)
 		}
@@ -298,6 +352,7 @@ func (s *BackendServer) handleStreamingRequest(
 			Status:       int32(statusCode),
 			Headers:      pb.HeaderMapFromHTTP(headers),
 			HeaderValues: pb.HeaderValuesFromHTTP(headers),
+			Trailers:     pb.HeaderValuesFromHTTP(trailers),
 			Body:         pb.BodyStringForLegacy([]byte(body)),
 			BodyBytes:    []byte(body),
 			RequestId:    reqProto.RequestId,
@@ -334,6 +389,14 @@ func convertProtoToHTTPRequest(protoReq *pb.HTTPRequest) (*http.Request, error) 
 		return nil, err
 	}
 	req.Header = pb.HTTPHeaderFromProto(protoReq.Headers, protoReq.HeaderValues)
+	req.Trailer = validTrailers(pb.HTTPHeaderFromProto(nil, protoReq.Trailers))
+	if len(req.Trailer) != 0 {
+		// Transport emits request trailers only with an unknown content length.
+		req.ContentLength = -1
+		if req.Body == http.NoBody {
+			req.Body = io.NopCloser(body)
+		}
+	}
 	if host := forwardedHost(req.Header); host != "" {
 		req.Host = host
 	}

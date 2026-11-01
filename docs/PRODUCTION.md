@@ -24,6 +24,10 @@ Recommended defaults:
 - Keep `maxRequestBodySize`, `maxHeaderSize`, rate limits, and timeouts enabled.
 - Use `loadBalancingStrategy: "round_robin"` when multiple agents serve the same route.
 - Use an external TLS edge for certificate automation unless you explicitly need HARP HTTPS/HTTP3.
+- Set `trustedProxyCIDRs` to the immediate TLS edge addresses when it supplies
+  forwarding headers. HARP discards these headers from other peers. Ensure the
+  trusted edge sanitizes client-supplied forwarding headers; rate limiting still
+  applies to the directly connected peer, not the forwarded client IP.
 
 ## Admin UI
 
@@ -45,9 +49,11 @@ it on a public interface.
 
 ## Caching
 
-When `enableCache` is true, HARP caches eligible non-streaming `GET` responses
-with status 200 for the configured `cacheTTL`. `HEAD` can reuse a cached `GET`
-response. Requests containing cookies, forwarded authorization, range or
+When `enableCache` is true, HARP caches eligible non-streaming `GET` and
+[`QUERY`](https://www.rfc-editor.org/rfc/rfc10008.html) responses with status
+200 for the configured `cacheTTL`. QUERY cache keys include the request body
+and forwarded content metadata; QUERY and GET entries are separate. `HEAD` can
+reuse a cached `GET` response. Requests containing cookies, forwarded authorization, range or
 conditional headers bypass the cache. Noncanonical header maps injected by
 middleware also bypass it. Route Basic Auth is checked first and removed before
 forwarding; a response behind a shared route credential can be cached if its
@@ -70,8 +76,36 @@ supplies correct cache and `Vary` headers. Changing the cache-key format makes
 existing disk entries unreachable; clear the cache or remove the old cache
 directory to reclaim that space.
 
+HARP forwards `QUERY` requests and their bodies to the backend and treats them
+as idempotent for retry purposes. When local CORS handling is enabled, its
+preflight response permits `QUERY`; it does not advertise backend query formats
+or forward `OPTIONS` discovery requests. Configure route method restrictions to
+allow `QUERY` where needed.
+
 Requests exceeding `maxRequestBodySize` are rejected with 413. A body shorter
-than its declared `Content-Length` is rejected with 400 before forwarding.
+than its declared `Content-Length` is rejected with 400 before forwarding when
+request buffering is used. `enableStreamingUploads` opts into incremental
+forwarding; the backend can observe partial content before a size or read error
+is detected. See [Interfaces and formats](INTERFACES_AND_FORMATS.md) for the
+limits and compatibility behavior.
+
+## Trace context
+
+HARP forwards the W3C `traceparent` and `tracestate` request headers and, when
+local CORS handling is enabled, permits them in preflight responses. Set
+`HARP_TRACING_ENABLED=true` on the proxy and gateway to enable OpenTelemetry
+spans and OTLP/HTTP export. The standard `OTEL_EXPORTER_OTLP_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_TRACES_SAMPLER`, and
+`OTEL_TRACES_SAMPLER_ARG` environment variables configure export and sampling.
+The exporter defaults to `http://localhost:4318` when no endpoint is set.
+
+The proxy records a server span and cache/retry events. The backend bridge
+records a server span and the gateway records a client span for the upstream.
+Embedded Go backends can install their own OpenTelemetry tracer provider;
+without one the instrumentation is a no-op. HTTP request and response bodies,
+header values, URLs and credentials are not recorded as span attributes.
+Forwarded trace headers participate in cache keys, so requests with different
+trace context do not share entries. Avoid sensitive information in trace context.
 
 ## Load Balancing
 

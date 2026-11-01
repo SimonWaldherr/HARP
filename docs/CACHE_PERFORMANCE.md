@@ -118,6 +118,31 @@ and forwarded GET at 8,187 to 7,035 B/op (89 to 86 allocations). The newer
 version also performs additional admission checks. Timing varied substantially,
 so these results do not establish an end-to-end throughput change.
 
+## Reusing legacy response text
+
+When a cacheable response's legacy string matches its binary body and is valid
+UTF-8, the cache reuses the immutable string. The cached byte slice remains an
+independent copy. Binary or mismatched representations still use the byte field
+as the source of truth. Reusing a substring can retain its larger backing string
+for as long as the cached entry remains alive.
+
+Measured on 2026-10-31 with Go 1.27.3, darwin/arm64, Apple M2 Max, 12 logical
+CPUs. Values are medians of three alternating 300-ms runs, using `44ba931` with
+the same additional benchmark as the baseline. Each iteration simulates a cache
+miss using an in-process backend and recorder; the test cache retains the last
+response. Network transport, Protobuf encoding, and real cache eviction are not
+included.
+
+| Response | Before B/op | After B/op | Before allocs/op | After allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| UTF-8, 1 KiB | 8,488 | 7,471 | 83 | 82 |
+| UTF-8, 64 KiB | 202,039 | 136,574 | 83 | 82 |
+| Binary, 64 KiB | 136,565 | 136,590 | 82 | 82 |
+
+The 64-KiB UTF-8 case allocates about 32% fewer bytes in this benchmark. Timing
+varied substantially, including for the unchanged binary case, so these results
+do not establish a general latency or throughput improvement.
+
 ## Disk cache monitoring and concurrent replacement
 
 `DiskCache.Size` counts `.json` directory entries in bounded batches without
@@ -158,6 +183,7 @@ go test -run '^$' -bench '^BenchmarkHTTPHandlerForwarded$' -benchmem -benchtime=
 go test -run '^$' -bench '^BenchmarkDiskCache(Size|SetParallel)$' -benchmem -benchtime=300ms -count=3 .
 go test -race -run '^TestDiskCache' .
 go test -run '^$' -bench '^BenchmarkGetCacheKeyWithBody$' -benchmem -benchtime=300ms -count=3 .
+go test -run '^$' -bench '^BenchmarkHTTPHandlerCacheFill$' -benchmem -benchtime=300ms -count=3 .
 ```
 
 The eviction benchmark cycles through capacity plus one keys. The refresh

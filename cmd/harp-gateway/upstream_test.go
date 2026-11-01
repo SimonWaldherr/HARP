@@ -107,6 +107,25 @@ func TestUpstreamRedirectNotFollowed(t *testing.T) {
 	}
 }
 
+func TestUpstreamQuery(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != "QUERY" || string(body) != "select *" || r.Header.Get("Content-Type") != "application/sql" {
+			t.Errorf("QUERY changed: method=%q body=%q content-type=%q error=%v", r.Method, body, r.Header.Get("Content-Type"), err)
+		}
+		w.Header().Set("Accept-Query", "application/sql")
+		io.WriteString(w, "result")
+	}))
+	defer upstream.Close()
+	req := httptest.NewRequest("QUERY", "http://local/search", strings.NewReader("select *"))
+	req.Header.Set("Content-Type", "application/sql")
+	rec := httptest.NewRecorder()
+	gatewayHandler(t, ServiceConfig{Name: "query", Route: "/", Upstream: upstream.URL}).ServeHTTP(rec, req)
+	if rec.Code != 200 || rec.Body.String() != "result" || rec.Header().Get("Accept-Query") != "application/sql" {
+		t.Fatalf("QUERY response changed: %d %q %v", rec.Code, rec.Body.String(), rec.Header())
+	}
+}
+
 func TestUpstreamH2C(t *testing.T) {
 	upstream := httptest.NewServer(h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 2 {

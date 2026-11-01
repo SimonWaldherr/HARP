@@ -20,6 +20,11 @@ message HTTPRequest {
   int64 timestamp = 6;
   repeated HTTPHeader headerValues = 7;
   bytes bodyBytes = 8;
+  // Trailers are available after the proxy has read the request body.
+  repeated HTTPHeader trailers = 9;
+  // When true, request content follows in HTTPUpload frames.
+  bool streamingBody = 10;
+  int64 contentLength = 11;
 }
 
 // Represents an HTTP response from the backend to the proxy.
@@ -35,6 +40,8 @@ message HTTPResponse {
   int64 latency = 7;
   repeated HTTPHeader headerValues = 8;
   bytes bodyBytes = 9;
+  // Final trailer values; for streaming responses they accompany the end frame.
+  repeated HTTPHeader trailers = 10;
 }
 
 // Raw bytes exchanged after a WebSocket HTTP upgrade.
@@ -62,6 +69,23 @@ message Registration {
   uint32 weight = 12;
   uint32 maxInflight = 13;
   bool initiallyUnready = 14;
+  // The backend can receive HTTP request trailers.
+  bool supportsHttpTrailers = 15;
+  bool supportsStreamingUploads = 16;
+}
+
+message HTTPUpload {
+  string requestId = 1;
+  bytes data = 2;
+  bool end = 3;
+  string error = 4;
+  repeated HTTPHeader trailers = 5;
+}
+
+// A backend requests one upload chunk or cancels further upload delivery.
+message HTTPUploadControl {
+  string requestId = 1;
+  bool cancel = 2;
 }
 
 message AuthHello { string nodeId = 1; }
@@ -116,6 +140,7 @@ message ClientMessage {
     AuthHello authHello = 4;
     LeaseRenewal leaseRenewal = 5;
     ServiceHello serviceHello = 6;
+    HTTPUploadControl httpUploadControl = 7;
   }
 }
 
@@ -128,6 +153,7 @@ message ServerMessage {
     RegistrationResult registrationResult = 4;
     LeaseResult leaseResult = 5;
     ServiceHello serviceHello = 6;
+    HTTPUpload httpUpload = 7;
   }
 }
 

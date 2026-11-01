@@ -37,10 +37,18 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	pb "github.com/SimonWaldherr/HARP/harp"
+	"github.com/SimonWaldherr/HARP/internal/telemetry"
 	"github.com/google/uuid"
 	"github.com/quic-go/quic-go/http3"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/http/httpguts"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
@@ -93,6 +101,7 @@ type Config struct {
 	WriteTimeout            string   `json:"writeTimeout"`
 	IdleTimeout             string   `json:"idleTimeout"`
 	MaxRequestBodySize      int64    `json:"maxRequestBodySize"`
+	EnableStreamingUploads  bool     `json:"enableStreamingUploads"`
 	EnableCORS              bool     `json:"enableCORS"`
 	CORSAllowedOrigins      string   `json:"corsAllowedOrigins"`
 	GracefulShutdownDelay   string   `json:"gracefulShutdownDelay"`
@@ -102,6 +111,7 @@ type Config struct {
 	AdminPassword           string   `json:"adminPassword"`
 	AdminInsecureSkipAuth   bool     `json:"adminInsecureSkipAuth"`
 	AdminAllowedCIDRs       []string `json:"adminAllowedCIDRs"`
+	TrustedProxyCIDRs       []string `json:"trustedProxyCIDRs"`
 }
 
 type AllowedRegistrationRule struct {
@@ -150,6 +160,7 @@ var (
 	metrics                  *Metrics
 	allowedRegistrationRules []compiledAllowedRegistrationRule
 	adminAllowedPrefixes     []netip.Prefix
+	trustedProxyPrefixes     []netip.Prefix
 )
 
 const (
@@ -673,9 +684,14 @@ func readRequestBody(r *http.Request, maxSize int64) ([]byte, error) {
 	return body, nil
 }
 
+const methodQuery = "QUERY"
+
 func cacheLookupMethod(method string) (string, bool) {
 	if method == http.MethodGet || method == http.MethodHead {
 		return http.MethodGet, true
+	}
+	if method == methodQuery {
+		return methodQuery, true
 	}
 	return "", false
 }
@@ -713,6 +729,15 @@ func responseBodyLength(resp *pb.HTTPResponse) int {
 		return len(resp.BodyBytes)
 	}
 	return len(resp.Body)
+}
+
+// Reuse a matching immutable legacy string while the cache owns its byte copy.
+// Peers may send mismatched representations or binary data, so verify both.
+func cachedLegacyBody(resp *pb.HTTPResponse, body []byte) string {
+	if len(resp.Body) == len(body) && bytes.Equal([]byte(resp.Body), body) && utf8.ValidString(resp.Body) {
+		return resp.Body
+	}
+	return pb.BodyStringForLegacy(body)
 }
 
 // getCacheKey computes a key for caching.
@@ -854,7 +879,9 @@ func cacheResponseHeaderEligible(name string, values []string) bool {
 		for _, value := range values {
 			for _, field := range strings.Split(value, ",") {
 				field = strings.TrimSpace(field)
-				if field == "*" || isVolatileCacheHeader(field) {
+				// The tracing span is injected after lookup, so the forwarded
+				// trace context can differ from the context used in the key.
+				if field == "*" || isVolatileCacheHeader(field) || strings.EqualFold(field, "traceparent") || strings.EqualFold(field, "tracestate") {
 					return false
 				}
 			}
@@ -908,25 +935,27 @@ func lowerASCII(char byte) byte {
 
 // --- Global registries for backends and pending responses ---
 type backendConn struct {
-	protocolVersion uint32
-	capabilities    []string
-	lease           *serviceLease
-	weight          uint32
-	maxInflight     int64
-	unready         atomic.Bool
-	draining        atomic.Bool
-	id              string
-	nodeID          string
-	name            string
-	connectedAt     time.Time
-	lastActivity    atomic.Int64
-	bytesSent       atomic.Int64
-	bytesReceived   atomic.Int64
-	stream          pb.HarpService_ProxyServer
-	routes          []registeredRoute
-	mu              sync.Mutex // protects stream writes
-	failed          atomic.Bool
-	inflight        atomic.Int64
+	protocolVersion          uint32
+	supportsHTTPTrailers     bool
+	supportsStreamingUploads bool
+	capabilities             []string
+	lease                    *serviceLease
+	weight                   uint32
+	maxInflight              int64
+	unready                  atomic.Bool
+	draining                 atomic.Bool
+	id                       string
+	nodeID                   string
+	name                     string
+	connectedAt              time.Time
+	lastActivity             atomic.Int64
+	bytesSent                atomic.Int64
+	bytesReceived            atomic.Int64
+	stream                   pb.HarpService_ProxyServer
+	routes                   []registeredRoute
+	mu                       sync.Mutex // protects stream writes
+	failed                   atomic.Bool
+	inflight                 atomic.Int64
 }
 
 type backendPool struct {
@@ -1102,7 +1131,8 @@ var (
 	backendPathIndex    = make(map[string][]*backendPool)
 	backendIndexedPools int
 	// Pending responses keyed by request ID.
-	pendingResponses        = newShardedStore[chan *pb.HTTPResponse]()
+	pendingResponses        = newShardedStore[*pendingHTTPResponse]()
+	pendingUploads          = newShardedStore[*pendingUpload]()
 	pendingWebSockets       = newShardedStore[*proxyWebSocketTunnel]()
 	startTime               time.Time
 	requestSem              chan struct{}
@@ -1134,6 +1164,9 @@ const (
 	// Small burst buffer for streamed chunks to reduce head-of-line blocking
 	// on backend receive loops while keeping per-request memory bounded.
 	responseChannelBufferSize = 8
+	// Allocated only when a streaming response outpaces its client.
+	responseBurstBufferSize  = 32
+	responseBurstBufferBytes = 8 << 20
 )
 
 func healthSnapshot(status, check string) map[string]interface{} {
@@ -1533,7 +1566,7 @@ func (s *harpService) Proxy(stream pb.HarpService_ProxyServer) error {
 	logInfo("Accepted registration from backend: %s (routes: %d)", reg.Name, len(reg.Routes))
 
 	// Create backend connection.
-	conn := &backendConn{stream: stream, id: uuid.New().String(), name: reg.Name, connectedAt: time.Now()}
+	conn := &backendConn{stream: stream, id: uuid.New().String(), name: reg.Name, connectedAt: time.Now(), supportsHTTPTrailers: reg.SupportsHttpTrailers, supportsStreamingUploads: reg.SupportsStreamingUploads}
 	registrationResult, err := negotiateServices(reg, conn)
 	if err != nil {
 		return err
@@ -1622,6 +1655,16 @@ func (s *harpService) Proxy(stream pb.HarpService_ProxyServer) error {
 			}
 			conn.lastActivity.Store(time.Now().UnixNano())
 			conn.bytesReceived.Add(int64(proto.Size(clientMsg)))
+			if control := clientMsg.GetHttpUploadControl(); control != nil {
+				if upload, ok := pendingUploads.Get(control.RequestId); ok && upload.conn == conn {
+					if control.Cancel {
+						upload.cancel()
+					} else {
+						upload.credit()
+					}
+				}
+				continue
+			}
 			if renewal := clientMsg.GetLeaseRenewal(); renewal != nil {
 				result, err := conn.renewLease(renewal, time.Now())
 				if err != nil {
@@ -1845,36 +1888,122 @@ func isRegistrationAllowed(path, key string) bool {
 	return ok
 }
 
-func deliverPendingResponse(ctx context.Context, resp *pb.HTTPResponse, ch chan<- *pb.HTTPResponse) bool {
-	if responseHeaderEnabled(resp, pb.StreamHeader) {
-		select {
-		case ch <- resp:
-			return true
-		case <-ctx.Done():
-			return false
-		}
+type pendingHTTPResponse struct {
+	ch           chan *pb.HTTPResponse
+	done         chan struct{}
+	overflow     chan struct{}
+	overflowOnce sync.Once
+	mu           sync.Mutex
+	backlog      chan *pb.HTTPResponse
+	backlogBytes atomic.Int64
+}
+
+func deliverPendingResponse(ctx context.Context, resp *pb.HTTPResponse, pending *pendingHTTPResponse) bool {
+	pending.mu.Lock()
+	defer pending.mu.Unlock()
+	select {
+	case <-pending.overflow:
+		return false
+	default:
+	}
+	if pending.backlog != nil {
+		return pending.enqueueBacklog(ctx, resp)
 	}
 	select {
-	case ch <- resp:
+	case pending.ch <- resp:
 		return true
+	case <-pending.done:
+		return false
 	case <-ctx.Done():
 		return false
 	default:
-		logWarn("Dropping response for request %s: response channel full", resp.RequestId)
-		if metrics != nil {
-			metrics.BackendErrors.Add(1)
+		if responseHeaderEnabled(resp, pb.StreamHeader) && pending.done != nil && pending.overflow != nil {
+			pending.backlog = make(chan *pb.HTTPResponse, responseBurstBufferSize)
+			if !pending.enqueueBacklog(ctx, resp) {
+				return false
+			}
+			go pending.drainBacklog()
+			return true
 		}
-		return false
+		return pending.abortOverflow(resp)
 	}
 }
 
+// enqueueBacklog is called with mu held, keeping chunk order across senders.
+func (pending *pendingHTTPResponse) enqueueBacklog(ctx context.Context, resp *pb.HTTPResponse) bool {
+	size := int64(proto.Size(resp))
+	if size > responseBurstBufferBytes-pending.backlogBytes.Load() {
+		return pending.abortOverflow(resp)
+	}
+	pending.backlogBytes.Add(size)
+	select {
+	case <-pending.done:
+		pending.backlogBytes.Add(-size)
+		return false
+	case <-ctx.Done():
+		pending.backlogBytes.Add(-size)
+		return false
+	case pending.backlog <- resp:
+		return true
+	default:
+		pending.backlogBytes.Add(-size)
+		return pending.abortOverflow(resp)
+	}
+}
+
+func (pending *pendingHTTPResponse) drainBacklog() {
+	for {
+		select {
+		case <-pending.done:
+			return
+		case <-pending.overflow:
+			return
+		case resp := <-pending.backlog:
+			select {
+			case pending.ch <- resp:
+				pending.backlogBytes.Add(-int64(proto.Size(resp)))
+			case <-pending.done:
+				return
+			case <-pending.overflow:
+				return
+			}
+		}
+	}
+}
+
+func (pending *pendingHTTPResponse) abortOverflow(resp *pb.HTTPResponse) bool {
+	pending.overflowOnce.Do(func() {
+		if pending.overflow != nil {
+			close(pending.overflow)
+		}
+	})
+	logWarn("Response buffer full for request %s; aborting response", resp.RequestId)
+	if metrics != nil {
+		metrics.BackendErrors.Add(1)
+	}
+	return false
+}
+
 func deliverPendingWebSocket(ctx context.Context, data *pb.WebSocketData, tunnel *proxyWebSocketTunnel) bool {
+	select {
+	case <-tunnel.overflow:
+		return false
+	default:
+	}
 	select {
 	case tunnel.ch <- data:
 		return true
 	case <-tunnel.done:
 		return false
 	case <-ctx.Done():
+		return false
+	default:
+		tunnel.overflowOnce.Do(func() {
+			if tunnel.overflow != nil {
+				close(tunnel.overflow)
+			}
+		})
+		logWarn("WebSocket buffer full for request %s; closing tunnel", data.RequestId)
 		return false
 	}
 }
@@ -1892,8 +2021,19 @@ func acquireConcurrencySlot(w http.ResponseWriter, semaphore chan struct{}, mess
 	}
 }
 
+func markHTTPSpanStatus(span trace.Span, status int) {
+	span.SetAttributes(attribute.Int("http.response.status_code", status))
+	if status >= 500 {
+		span.SetStatus(codes.Error, http.StatusText(status))
+	}
+}
+
 // --- HTTP Handler for Client Requests ---
 func httpHandler(w http.ResponseWriter, r *http.Request) {
+	traceCtx := propagation.TraceContext{}.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+	traceCtx, span := otel.Tracer("github.com/SimonWaldherr/HARP/proxy").Start(traceCtx, "HTTP "+r.Method, trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attribute.String("http.request.method", r.Method)))
+	defer span.End()
+	r = r.WithContext(traceCtx)
 	start := time.Now()
 	metricShard := uint64(start.UnixNano())
 	requestRouteMetrics := metrics.unmatchedRouteMetrics()
@@ -1910,10 +2050,11 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 			origin = "*"
 		}
 		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, QUERY, POST, PUT, DELETE, OPTIONS, PATCH")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, traceparent, tracestate")
 		w.Header().Set("Access-Control-Max-Age", "86400")
 		if r.Method == http.MethodOptions {
+			markHTTPSpanStatus(span, http.StatusNoContent)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -1927,6 +2068,7 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		busyMessage = "WebSocket capacity exhausted"
 	}
 	if !acquireConcurrencySlot(w, requestSemaphore, busyMessage) {
+		markHTTPSpanStatus(span, http.StatusServiceUnavailable)
 		return
 	}
 	if requestSemaphore != nil {
@@ -1936,6 +2078,7 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 	// Rate limiting
 	clientIP := clientIPFromRemoteAddr(r.RemoteAddr)
 	if !rateLimiter.Allow(clientIP) {
+		markHTTPSpanStatus(span, http.StatusTooManyRequests)
 		metrics.RateLimited.Add(1)
 		http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
 		return
@@ -1953,10 +2096,12 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 
 	if chosen == nil {
 		if matchedRoute != "" {
+			markHTTPSpanStatus(span, http.StatusServiceUnavailable)
 			http.Error(w, "Service temporarily unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		logWarn("No matching route for %s", r.URL.String())
+		markHTTPSpanStatus(span, http.StatusNotFound)
 		http.NotFound(w, r)
 		return
 	}
@@ -1971,25 +2116,43 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 
 	authenticatedRoute := false
 	if len(routeAuth.methods) > 0 && !slices.Contains(routeAuth.methods, r.Method) {
+		markHTTPSpanStatus(span, http.StatusMethodNotAllowed)
 		w.Header().Set("Allow", strings.Join(routeAuth.methods, ", "))
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if routeAuth.password != "" {
 		if !requireBasicAuth(w, r, routeAuth.username, routeAuth.password, "HARP Route") {
+			markHTTPSpanStatus(span, http.StatusUnauthorized)
 			return
 		}
 		authenticatedRoute = true
 	}
 
-	bodyBytes, err := readRequestBody(r, config.MaxRequestBodySize)
-	if err != nil {
-		if errors.Is(err, errRequestBodyTooLarge) {
+	streamUpload := config.EnableStreamingUploads && chosen.supportsStreamingUploads && !isWS && r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != methodQuery
+	var bodyBytes []byte
+	var err error
+	var interruptUpload func() error
+	if streamUpload {
+		if config.MaxRequestBodySize > 0 && r.ContentLength > config.MaxRequestBodySize {
+			markHTTPSpanStatus(span, http.StatusRequestEntityTooLarge)
 			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		http.Error(w, "Error reading body", http.StatusBadRequest)
-		return
+		interruptUpload, streamUpload = streamingUploadDeadline(w, configuredRequestTimeout())
+	}
+	if !streamUpload {
+		bodyBytes, err = readRequestBody(r, config.MaxRequestBodySize)
+		if err != nil {
+			if errors.Is(err, errRequestBodyTooLarge) {
+				markHTTPSpanStatus(span, http.StatusRequestEntityTooLarge)
+				http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			markHTTPSpanStatus(span, http.StatusBadRequest)
+			http.Error(w, "Error reading body", http.StatusBadRequest)
+			return
+		}
 	}
 	edgeRequestID := requestIDFromRequest(r)
 	w.Header().Set("X-Request-ID", edgeRequestID)
@@ -2009,9 +2172,9 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 	if cacheLookup {
 		requestCacheable, onlyCached := cacheRequestPolicy(r.Header, forwardHeaders)
 		onlyIfCached = onlyCached
-		cacheLookup = requestCacheable && !isWS && config.EnableCache && cacheStore != nil
+		cacheLookup = requestCacheable && len(r.Trailer) == 0 && !isWS && config.EnableCache && cacheStore != nil
 	}
-	cacheStoreResponse := cacheLookup && r.Method == http.MethodGet
+	cacheStoreResponse := cacheLookup && r.Method != http.MethodHead
 	var cacheKey string
 	if cacheLookup {
 		var cacheBody []byte
@@ -2023,15 +2186,27 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 			if resp != nil && resp.Status == http.StatusOK {
 				logDebug("Cache hit for %s", r.URL.String())
 				metrics.CacheHits.Add(1)
+				span.AddEvent("cache.hit")
+				markHTTPSpanStatus(span, http.StatusOK)
 				writeCachedResponse(w, r.Method, resp)
 				return
 			}
 		}
 		metrics.CacheMisses.Add(1)
+		span.AddEvent("cache.miss")
 	}
-	if onlyIfCached && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+	if onlyIfCached {
+		markHTTPSpanStatus(span, http.StatusGatewayTimeout)
 		http.Error(w, "No cached response available", http.StatusGatewayTimeout)
 		return
+	}
+	if len(r.Trailer) > 0 && !chosen.supportsHTTPTrailers {
+		markHTTPSpanStatus(span, http.StatusBadGateway)
+		http.Error(w, "Backend does not support request trailers", http.StatusBadGateway)
+		return
+	}
+	if span.SpanContext().IsValid() {
+		propagation.TraceContext{}.Inject(traceCtx, propagation.HeaderCarrier(forwardHeaders))
 	}
 
 	// Only backend-bound requests need the repeated wire headers and internal ID.
@@ -2045,22 +2220,34 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Build an HTTPRequest message.
 	httpReq := &pb.HTTPRequest{
-		Method:       r.Method,
-		Url:          r.URL.String(),
-		Headers:      headers,
-		HeaderValues: headerValues,
-		Body:         pb.BodyStringForLegacy(bodyBytes),
-		BodyBytes:    bodyBytes,
-		RequestId:    reqID,
-		Timestamp:    time.Now().UnixNano(),
+		Method:        r.Method,
+		Url:           r.URL.String(),
+		Headers:       headers,
+		HeaderValues:  headerValues,
+		Body:          pb.BodyStringForLegacy(bodyBytes),
+		BodyBytes:     bodyBytes,
+		Trailers:      pb.HeaderValuesFromHTTP(r.Trailer),
+		StreamingBody: streamUpload,
+		ContentLength: r.ContentLength,
+		RequestId:     reqID,
+		Timestamp:     time.Now().UnixNano(),
 	}
 
 	// Prepare channel for response.
 	respCh := make(chan *pb.HTTPResponse, responseChannelBufferSize)
-	pendingResponses.Set(reqID, respCh)
+	pending := &pendingHTTPResponse{ch: respCh, done: make(chan struct{}), overflow: make(chan struct{})}
+	pendingResponses.Set(reqID, pending)
 	defer func() {
 		pendingResponses.Delete(reqID)
+		close(pending.done)
 	}()
+	var upload *pendingUpload
+	var uploadResult <-chan error
+	if streamUpload {
+		upload = &pendingUpload{credits: make(chan struct{}, 1), done: make(chan struct{}), result: make(chan error, 1), body: r.Body, conn: chosen, interrupt: interruptUpload}
+		pendingUploads.Set(reqID, upload)
+		defer func() { pendingUploads.Delete(reqID); upload.cancel() }()
+	}
 
 	// Send the HTTPRequest to the chosen backend.
 	serverMsg := &pb.ServerMessage{Payload: &pb.ServerMessage_HttpRequest{HttpRequest: httpReq}}
@@ -2069,25 +2256,35 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		chosen.failed.Store(true)
 		inflightConn.inflight.Add(-1)
 		inflightConn = nil
-		if isIdempotentMethod(r.Method) {
+		if !streamUpload && isIdempotentMethod(r.Method) {
 			if replacement, _, _ := reserveBackend(r.Host, r.URL.Path); replacement != nil {
-				logWarn("Backend send failed; retrying %s %s on another pooled connection", r.Method, r.URL.Path)
-				chosen = replacement
-				inflightConn = replacement
-				err = sendBackendMessage(chosen, serverMsg)
-				if err != nil {
-					chosen.failed.Store(true)
-					inflightConn.inflight.Add(-1)
-					inflightConn = nil
+				if len(r.Trailer) > 0 && !replacement.supportsHTTPTrailers {
+					replacement.inflight.Add(-1)
+				} else {
+					span.AddEvent("backend.retry")
+					logWarn("Backend send failed; retrying %s %s on another pooled connection", r.Method, r.URL.Path)
+					chosen = replacement
+					inflightConn = replacement
+					err = sendBackendMessage(chosen, serverMsg)
+					if err != nil {
+						chosen.failed.Store(true)
+						inflightConn.inflight.Add(-1)
+						inflightConn = nil
+					}
 				}
 			}
 		}
 	}
 	if err != nil {
+		markHTTPSpanStatus(span, http.StatusBadGateway)
 		http.Error(w, "Error forwarding request", http.StatusBadGateway)
 		logError("Error sending to backend: %v", err)
 		metrics.BackendErrors.Add(1)
 		return
+	}
+	if upload != nil {
+		uploadResult = upload.result
+		go upload.run(chosen, r, reqID, config.MaxRequestBodySize)
 	}
 
 	// Wait for the response while releasing resources promptly when the client
@@ -2098,16 +2295,61 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 	defer timer.Stop()
 	flusher, canFlush := w.(http.Flusher)
 
+waitResponse:
 	select {
+	case uploadErr := <-uploadResult:
+		if uploadErr == nil {
+			uploadResult = nil
+			goto waitResponse
+		}
+		if errors.Is(uploadErr, errRequestBodyTooLarge) {
+			markHTTPSpanStatus(span, http.StatusRequestEntityTooLarge)
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+		} else {
+			markHTTPSpanStatus(span, http.StatusBadRequest)
+			http.Error(w, "Error reading or forwarding body", http.StatusBadRequest)
+		}
+		return
+	case <-pending.overflow:
+		markHTTPSpanStatus(span, http.StatusBadGateway)
+		metrics.BackendErrors.Add(1)
+		http.Error(w, "Backend response buffer full", http.StatusBadGateway)
+		return
 	case resp := <-respCh:
+		if upload != nil {
+			upload.cancel()
+			if uploadResult != nil {
+				select {
+				case uploadErr := <-uploadResult:
+					if uploadErr != nil {
+						if errors.Is(uploadErr, errRequestBodyTooLarge) {
+							markHTTPSpanStatus(span, http.StatusRequestEntityTooLarge)
+							http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+						} else {
+							markHTTPSpanStatus(span, http.StatusBadRequest)
+							http.Error(w, "Error reading or forwarding body", http.StatusBadRequest)
+						}
+						return
+					}
+				case <-timer.C:
+					markHTTPSpanStatus(span, http.StatusGatewayTimeout)
+					http.Error(w, "Timeout stopping upload", http.StatusGatewayTimeout)
+					return
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
 		isStream := responseHeaderEnabled(resp, pb.StreamHeader)
 		firstStatus := int(resp.Status)
 		// The gRPC response is final; interim 1xx statuses cannot complete it.
 		if firstStatus < 200 || firstStatus > 999 {
+			markHTTPSpanStatus(span, http.StatusBadGateway)
 			metrics.BackendErrors.Add(1)
 			http.Error(w, "Invalid backend response status", http.StatusBadGateway)
 			return
 		}
+		markHTTPSpanStatus(span, firstStatus)
 		bodyAllowed := responseBodyAllowed(r.Method, firstStatus)
 		if !bodyAllowed {
 			isStream = false
@@ -2116,9 +2358,27 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 			metrics.ActiveStreams.Add(1)
 			defer metrics.ActiveStreams.Add(-1)
 		}
-		cacheStoreResponse = cacheStoreResponse && !isStream && cacheResponseEligible(resp)
+		cacheStoreResponse = cacheStoreResponse && !isStream && len(resp.Trailers) == 0 && cacheResponseEligible(resp)
 		firstHTTPHeaders := pb.HTTPHeaderFromProto(resp.Headers, resp.HeaderValues)
+		declaredTrailers := make(map[string]struct{})
+		for _, declaration := range firstHTTPHeaders.Values("Trailer") {
+			for _, name := range strings.Split(declaration, ",") {
+				name = http.CanonicalHeaderKey(strings.TrimSpace(name))
+				if httpguts.ValidHeaderFieldName(name) && httpguts.ValidTrailerHeader(name) && !isHopByHopHeader(name) {
+					declaredTrailers[name] = struct{}{}
+				}
+			}
+		}
+		for name := range pb.HTTPHeaderFromProto(nil, resp.Trailers) {
+			if httpguts.ValidHeaderFieldName(name) && httpguts.ValidTrailerHeader(name) && !isHopByHopHeader(name) {
+				declaredTrailers[name] = struct{}{}
+			}
+		}
+		cacheStoreResponse = cacheStoreResponse && len(declaredTrailers) == 0
 		firstHTTPHeaders = filterInternalHTTPHeaders(firstHTTPHeaders)
+		if isStream || len(resp.Trailers) > 0 {
+			deleteHTTPHeader(firstHTTPHeaders, "Content-Length")
+		}
 		// Request IDs belong to the current edge request, not to a cached response.
 		deleteHTTPHeader(firstHTTPHeaders, "X-Request-ID")
 		if isStream {
@@ -2127,6 +2387,16 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 		var bodyBytesBuilder []byte
 		wroteHeaders := false
 		for {
+			select {
+			case <-pending.overflow:
+				span.SetStatus(codes.Error, "backend response buffer full")
+				if wroteHeaders {
+					panic(http.ErrAbortHandler)
+				}
+				http.Error(w, "Backend response buffer full", http.StatusBadGateway)
+				return
+			default:
+			}
 			var respBody []byte
 			if bodyAllowed {
 				respBody = pb.BodyBytesFromProto(resp.Body, resp.BodyBytes)
@@ -2136,6 +2406,9 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 					firstHTTPHeaders.Set("Content-Length", strconv.Itoa(responseBodyLength(resp)))
 				}
 				copyHTTPHeaders(w.Header(), firstHTTPHeaders)
+				for name := range declaredTrailers {
+					w.Header().Add("Trailer", name)
+				}
 				w.Header().Set("X-Request-ID", edgeRequestID)
 				appendVia(w.Header())
 				w.WriteHeader(firstStatus)
@@ -2143,7 +2416,10 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if bodyAllowed && len(respBody) > 0 {
-				_, _ = w.Write(respBody)
+				if _, err := w.Write(respBody); err != nil {
+					span.SetStatus(codes.Error, "client write failed")
+					return
+				}
 				if cacheStoreResponse && !isStream {
 					bodyBytesBuilder = append(bodyBytesBuilder, respBody...)
 				}
@@ -2153,12 +2429,22 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if !isStream || responseHeaderEnabled(resp, pb.StreamEndHeader) {
+				for name, values := range pb.HTTPHeaderFromProto(nil, resp.Trailers) {
+					if !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidTrailerHeader(name) || isHopByHopHeader(name) {
+						continue
+					}
+					for _, value := range values {
+						if httpguts.ValidHeaderFieldValue(value) {
+							w.Header().Add(http.TrailerPrefix+name, value)
+						}
+					}
+				}
 				if cacheStoreResponse && !isStream {
 					cacheStore.Set(cacheKey, &pb.HTTPResponse{
 						Status:       int32(firstStatus),
 						Headers:      pb.HeaderMapFromHTTP(firstHTTPHeaders),
 						HeaderValues: pb.HeaderValuesFromHTTP(firstHTTPHeaders),
-						Body:         pb.BodyStringForLegacy(bodyBytesBuilder),
+						Body:         cachedLegacyBody(resp, bodyBytesBuilder),
 						BodyBytes:    bodyBytesBuilder,
 					})
 				}
@@ -2168,7 +2454,11 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 			resetTimer(timer, timeout)
 			select {
 			case resp = <-respCh:
+			case <-pending.overflow:
+				span.SetStatus(codes.Error, "backend response buffer full")
+				panic(http.ErrAbortHandler)
 			case <-timer.C:
+				span.SetStatus(codes.Error, "stream timeout")
 				metrics.BackendErrors.Add(1)
 				logWarn("Stream timeout for request %s", reqID)
 				return
@@ -2177,6 +2467,7 @@ func httpHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case <-timer.C:
+		markHTTPSpanStatus(span, http.StatusGatewayTimeout)
 		http.Error(w, "Timeout waiting for backend", http.StatusGatewayTimeout)
 		metrics.BackendErrors.Add(1)
 	case <-r.Context().Done():
@@ -2197,7 +2488,7 @@ func sendBackendMessage(conn *backendConn, msg *pb.ServerMessage) error {
 
 func isIdempotentMethod(method string) bool {
 	switch method {
-	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodTrace:
+	case http.MethodGet, http.MethodHead, methodQuery, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodTrace:
 		return true
 	default:
 		return false
@@ -2658,6 +2949,14 @@ func websocketForwardedRequestHeaders(r *http.Request) http.Header {
 }
 
 func addForwardedHeaders(headers http.Header, r *http.Request) {
+	if !trustedForwardingPeer(r.RemoteAddr) {
+		for name, values := range headers {
+			if strings.EqualFold(name, "Forwarded") || strings.EqualFold(name, "X-Real-IP") || (len(name) >= len("X-Forwarded-") && strings.EqualFold(name[:len("X-Forwarded-")], "X-Forwarded-")) {
+				clear(values)
+				delete(headers, name)
+			}
+		}
+	}
 	clientIP := clientIPFromRemoteAddr(r.RemoteAddr)
 	if clientIP != "" {
 		appendHeaderValue(headers, "X-Forwarded-For", clientIP)
@@ -2675,6 +2974,24 @@ func addForwardedHeaders(headers http.Header, r *http.Request) {
 	}
 	appendForwardedHeader(headers, clientIP, proto, r.Host)
 	appendVia(headers)
+}
+
+// Only the immediately connected peer can establish trust in a forwarded chain.
+func trustedForwardingPeer(remoteAddr string) bool {
+	if len(trustedProxyPrefixes) == 0 {
+		return false
+	}
+	addr, err := netip.ParseAddr(clientIPFromRemoteAddr(remoteAddr))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, prefix := range trustedProxyPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func copyHeaderIfPresent(dst, src http.Header, key string) {
@@ -3036,6 +3353,10 @@ func loadConfig(path string) {
 	if err != nil {
 		log.Fatalf("Config error: %v", err)
 	}
+	trustedProxyPrefixes, err = compileAddressPrefixes("trustedProxyCIDRs", config.TrustedProxyCIDRs)
+	if err != nil {
+		log.Fatalf("Config error: %v", err)
+	}
 }
 
 func validateConfig(config Config) error {
@@ -3104,6 +3425,9 @@ func validateConfig(config Config) error {
 	if _, err := compileAdminAllowedCIDRs(config.AdminAllowedCIDRs); err != nil {
 		errs = append(errs, err)
 	}
+	if _, err := compileAddressPrefixes("trustedProxyCIDRs", config.TrustedProxyCIDRs); err != nil {
+		errs = append(errs, err)
+	}
 
 	return errors.Join(errs...)
 }
@@ -3126,6 +3450,10 @@ func normalizeLoadBalancingStrategy(strategy string) string {
 }
 
 func compileAdminAllowedCIDRs(values []string) ([]netip.Prefix, error) {
+	return compileAddressPrefixes("adminAllowedCIDRs", values)
+}
+
+func compileAddressPrefixes(field string, values []string) ([]netip.Prefix, error) {
 	prefixes := make([]netip.Prefix, 0, len(values))
 	for _, value := range values {
 		value = strings.TrimSpace(value)
@@ -3135,14 +3463,14 @@ func compileAdminAllowedCIDRs(values []string) ([]netip.Prefix, error) {
 		if strings.Contains(value, "/") {
 			prefix, err := netip.ParsePrefix(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid adminAllowedCIDRs entry %q: %w", value, err)
+				return nil, fmt.Errorf("invalid %s entry %q: %w", field, value, err)
 			}
 			prefixes = append(prefixes, prefix.Masked())
 			continue
 		}
 		addr, err := netip.ParseAddr(value)
 		if err != nil {
-			return nil, fmt.Errorf("invalid adminAllowedCIDRs entry %q: %w", value, err)
+			return nil, fmt.Errorf("invalid %s entry %q: %w", field, value, err)
 		}
 		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
 	}
@@ -3155,6 +3483,10 @@ func main() {
 
 	startTime = time.Now()
 	loadConfig(*configPath)
+	shutdownTracing, err := telemetry.Setup(context.Background(), "harp-proxy")
+	if err != nil {
+		log.Fatalf("Configure tracing: %v", err)
+	}
 	logInfo("Enhanced HARP proxy starting with configuration: %s", *configPath)
 	if config.MaxConcurrentRequests > 0 {
 		requestSem = make(chan struct{}, config.MaxConcurrentRequests)
@@ -3221,5 +3553,8 @@ func main() {
 	defer cancel()
 
 	shutdownRunningServers(ctx)
+	if err := shutdownTracing(ctx); err != nil {
+		logWarn("Trace shutdown: %v", err)
+	}
 	logInfo("HARP proxy stopped")
 }

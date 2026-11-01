@@ -203,6 +203,7 @@ The `config.json` file controls the proxy behavior:
 | `enableGRPCTLS` | bool | `false` | Enable TLS for gRPC |
 | `enableHTTPS` | bool | `false` | Enable HTTPS server |
 | `enableHTTP3` | bool | `false` | Enable HTTP/3 (requires HTTPS) |
+| `trustedProxyCIDRs` | string[] | `[]` | IP addresses or CIDRs of immediate proxies whose forwarded headers HARP may trust |
 | `enableCache` | bool | `true` | Enable response caching |
 | `cacheType` | string | `memory` | `memory` or `disk` |
 | `cacheTTL` | string | `30m` | Cache entry TTL (Go duration) |
@@ -214,6 +215,7 @@ The `config.json` file controls the proxy behavior:
 | `enableRateLimit` | bool | `true` | Enable per-IP rate limiting |
 | `rateLimitPerSecond` | int | `100` | Max requests per second per IP |
 | `maxRequestBodySize` | int | `10485760` | Max request body in bytes (10 MB) |
+| `enableStreamingUploads` | bool | `false` | Stream eligible request bodies to compatible backends with bounded per-request flow control |
 | `enableCORS` | bool | `false` | Enable CORS headers |
 | `corsAllowedOrigins` | string | `*` | Allowed CORS origins |
 | `enableAdminUI` | bool | `false` | Enable the built-in web admin dashboard |
@@ -519,7 +521,7 @@ a stable connection. Go integrations can use `ListenAndServeContext` or
 `ListenAndServeHarpContext` for immediate cancellation during shutdown.
 
 Route pools skip failed streams immediately. If sending an idempotent request
-(`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, or `TRACE`) fails, HARP retries once
+(`GET`, `HEAD`, `QUERY`, `PUT`, `DELETE`, `OPTIONS`, or `TRACE`) fails, HARP retries once
 on another healthy pooled backend. Non-idempotent `POST`, `PATCH`, and `CONNECT`
 requests are never duplicated automatically.
 
@@ -548,6 +550,16 @@ public request context and identify the proxy chain. WebSocket upgrades keep
 `Connection` and `Upgrade` only on the dedicated WebSocket tunnel path.
 `X-Request-ID` is propagated when supplied by the client and generated otherwise;
 backend handlers also see `r.Host` from `X-Forwarded-Host` when available.
+
+By default HARP discards incoming `Forwarded`, `X-Forwarded-*`, and `X-Real-IP`
+headers and constructs its own forwarding metadata. When HARP is behind a
+trusted TLS edge, configure `trustedProxyCIDRs` with the edge's immediate
+source IP addresses or networks, for example `["10.0.0.10/32", "2001:db8::/64"]`.
+The edge must remove or sanitize untrusted client-supplied forwarding headers
+before setting them. Existing installations relying on forwarded host or
+scheme headers must configure their edge's addresses when upgrading. Do not
+trust a network containing untrusted clients. Rate limiting continues to use
+the directly connected peer address, even for trusted edges.
 
 See [cmd/harp-gateway/gateway-example.json](cmd/harp-gateway/gateway-example.json) for the full example config.
 For Unix sockets, HTTP/2, WebSockets, and binary streaming, see

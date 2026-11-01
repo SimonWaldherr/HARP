@@ -114,7 +114,7 @@ func TestStreamingResponseWriterFlushesChunks(t *testing.T) {
 		end     bool
 	}
 	var chunks []sentChunk
-	writer := newStreamingResponseWriter(func(statusCode int, headers http.Header, body string, end bool) error {
+	writer := newStreamingResponseWriter(func(statusCode int, headers http.Header, trailers http.Header, body string, end bool) error {
 		chunks = append(chunks, sentChunk{status: statusCode, headers: headers, body: body, end: end})
 		return nil
 	})
@@ -203,6 +203,13 @@ func TestConvertProtoToHTTPRequest(t *testing.T) {
 			headers: map[string]string{"Content-Type": "application/json"},
 		},
 		{
+			name:    "QUERY with body",
+			method:  "QUERY",
+			url:     "http://example.com/search",
+			body:    `{"query":"test"}`,
+			headers: map[string]string{"Content-Type": "application/json"},
+		},
+		{
 			name:    "URL with query params",
 			method:  "GET",
 			url:     "http://example.com/search?q=test&page=1",
@@ -229,6 +236,10 @@ func TestConvertProtoToHTTPRequest(t *testing.T) {
 			}
 			if req.URL.String() != tc.url {
 				t.Errorf("expected URL %q, got %q", tc.url, req.URL.String())
+			}
+			body, err := io.ReadAll(req.Body)
+			if err != nil || string(body) != tc.body {
+				t.Errorf("body = %q, error = %v; want %q", body, err, tc.body)
 			}
 			for k, v := range tc.headers {
 				if req.Header.Get(k) != v {
