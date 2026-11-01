@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -114,8 +116,8 @@ func TestStreamingResponseWriterFlushesChunks(t *testing.T) {
 		end     bool
 	}
 	var chunks []sentChunk
-	writer := newStreamingResponseWriter(func(statusCode int, headers http.Header, trailers http.Header, body string, end bool) error {
-		chunks = append(chunks, sentChunk{status: statusCode, headers: headers, body: body, end: end})
+	writer := newStreamingResponseWriter(func(statusCode int, headers http.Header, trailers http.Header, body []byte, end bool) error {
+		chunks = append(chunks, sentChunk{status: statusCode, headers: headers, body: string(body), end: end})
 		return nil
 	})
 
@@ -146,6 +148,33 @@ func TestStreamingResponseWriterFlushesChunks(t *testing.T) {
 	}
 	if !chunks[2].end {
 		t.Fatal("expected final chunk to be marked as end")
+	}
+}
+
+type captureStreamingClient struct {
+	stubProxyClient
+	responses []*pb.HTTPResponse
+}
+
+func (s *captureStreamingClient) Send(msg *pb.ClientMessage) error {
+	s.responses = append(s.responses, msg.GetHttpResponse())
+	return nil
+}
+
+func TestStreamingResponseOwnsBody(t *testing.T) {
+	for _, payload := range [][]byte{[]byte("Grüße"), {0, 255, 128}} {
+		t.Run(fmt.Sprintf("%x", payload), func(t *testing.T) {
+			body := bytes.Clone(payload)
+			stream := &captureStreamingClient{}
+			route := RouteConfig{Streaming: true, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write(body)
+				clear(body)
+			})}
+			(&BackendServer{}).handleStreamingRequest(stream, &pb.HTTPRequest{RequestId: "test"}, httptest.NewRequest(http.MethodGet, "/", nil), route, &sync.Mutex{})
+			if len(stream.responses) != 2 || !bytes.Equal(stream.responses[0].BodyBytes, payload) || stream.responses[0].Body != pb.BodyStringForLegacy(payload) {
+				t.Fatalf("streamed response changed: %v", stream.responses)
+			}
+		})
 	}
 }
 

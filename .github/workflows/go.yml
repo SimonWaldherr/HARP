@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -25,6 +27,15 @@ jobs:
 
       - name: Verify Dependencies
         run: go mod tidy && git diff --exit-code go.mod go.sum
+
+      - name: Verify independent SDK dependency
+        run: ./scripts/check-module-compatibility.sh
+
+      - name: Verify standalone module manifests
+        run: |
+          for dir in harp harpserver demos/remote-helper-go demos/advanced-enterprise; do
+            (cd "$dir" && GOWORK=off go mod tidy -diff)
+          done
 
       - name: Format Check
         run: test -z "$(gofmt -l .)"

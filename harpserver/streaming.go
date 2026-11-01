@@ -16,12 +16,12 @@ type streamingResponseWriter struct {
 	code        int
 	wroteHeader bool
 	sentHeaders bool
-	send        func(statusCode int, headers http.Header, trailers http.Header, body string, end bool) error
+	send        func(statusCode int, headers http.Header, trailers http.Header, body []byte, end bool) error
 	sendErr     error
 	mu          sync.Mutex
 }
 
-func newStreamingResponseWriter(send func(statusCode int, headers http.Header, trailers http.Header, body string, end bool) error) *streamingResponseWriter {
+func newStreamingResponseWriter(send func(statusCode int, headers http.Header, trailers http.Header, body []byte, end bool) error) *streamingResponseWriter {
 	return &streamingResponseWriter{
 		headers: make(http.Header),
 		code:    http.StatusOK,
@@ -60,7 +60,7 @@ func (w *streamingResponseWriter) Write(b []byte) (int, error) {
 	if !w.wroteHeader {
 		w.wroteHeader = true
 	}
-	w.sendErr = w.send(w.code, headers, nil, string(b), false)
+	w.sendErr = w.send(w.code, headers, nil, b, false)
 	if w.sendErr != nil {
 		return 0, w.sendErr
 	}
@@ -76,7 +76,7 @@ func (w *streamingResponseWriter) Flush() {
 	headers, _ := responseHeadersAndTrailers(w.headers)
 	w.wroteHeader = true
 	w.sentHeaders = true
-	w.sendErr = w.send(w.code, headers, nil, "", false)
+	w.sendErr = w.send(w.code, headers, nil, nil, false)
 }
 
 func (w *streamingResponseWriter) Close() error {
@@ -92,6 +92,6 @@ func (w *streamingResponseWriter) Close() error {
 	}
 	w.wroteHeader = true
 	_, trailers := responseHeadersAndTrailers(w.headers)
-	w.sendErr = w.send(w.code, headers, trailers, "", true)
+	w.sendErr = w.send(w.code, headers, trailers, nil, true)
 	return w.sendErr
 }

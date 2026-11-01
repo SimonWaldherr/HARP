@@ -339,7 +339,7 @@ func (s *BackendServer) handleStreamingRequest(
 	sendMu *sync.Mutex,
 ) {
 	requestStart := time.Unix(0, reqProto.Timestamp)
-	send := func(statusCode int, headers http.Header, trailers http.Header, body string, end bool) error {
+	send := func(statusCode int, headers http.Header, trailers http.Header, body []byte, end bool) error {
 		if headers == nil {
 			headers = make(http.Header)
 		}
@@ -353,8 +353,8 @@ func (s *BackendServer) handleStreamingRequest(
 			Headers:      pb.HeaderMapFromHTTP(headers),
 			HeaderValues: pb.HeaderValuesFromHTTP(headers),
 			Trailers:     pb.HeaderValuesFromHTTP(trailers),
-			Body:         pb.BodyStringForLegacy([]byte(body)),
-			BodyBytes:    []byte(body),
+			Body:         pb.BodyStringForLegacy(body),
+			BodyBytes:    bytes.Clone(body),
 			RequestId:    reqProto.RequestId,
 			Timestamp:    time.Now().UnixNano(),
 			Cacheable:    false,

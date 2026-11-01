@@ -7,6 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 func TestIdentityFilesAndSignedRegistration(t *testing.T) {
@@ -51,5 +55,56 @@ func TestIdentityFilesAndSignedRegistration(t *testing.T) {
 	check, _ = RegistrationPayload(reg, nonce)
 	if ed25519.Verify(pub, check, reg.Signature) {
 		t.Fatal("replayed challenge accepted")
+	}
+}
+
+// Older peers retain unknown Protobuf fields. Registration signatures must
+// remain valid when those peers re-encode the advertised capabilities.
+func TestRegistrationSignatureWithOlderSchema(t *testing.T) {
+	oldFile := protodesc.ToFileDescriptorProto(File_harp_harp_proto)
+	for _, message := range oldFile.MessageType {
+		if message.GetName() == "Registration" {
+			fields := message.Field[:0]
+			for _, field := range message.Field {
+				if field.GetNumber() < 15 {
+					fields = append(fields, field)
+				}
+			}
+			message.Field = fields
+		}
+	}
+	desc, err := protodesc.NewFile(oldFile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := bytes.Repeat([]byte{1}, 32)
+	reg := &Registration{Name: "node", NodeId: NodeID(pub), PublicKey: pub, Routes: []*Route{{Path: "/api"}}, SupportsHttpTrailers: true, SupportsStreamingUploads: true}
+	payload, err := RegistrationPayload(reg, nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.Signature = ed25519.Sign(key, payload)
+	wire, err := proto.Marshal(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := dynamicpb.NewMessage(desc.Messages().ByName("Registration"))
+	if err := proto.Unmarshal(wire, legacy); err != nil {
+		t.Fatal(err)
+	}
+	signature := bytes.Clone(legacy.Get(legacy.Descriptor().Fields().ByName("signature")).Bytes())
+	legacy.Clear(legacy.Descriptor().Fields().ByName("signature"))
+	data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyPayload := append([]byte("HARP registration Ed25519 v1\x00"), nonce...)
+	legacyPayload = append(legacyPayload, data...)
+	if !ed25519.Verify(pub, legacyPayload, signature) {
+		t.Fatal("older schema could not verify the registration")
 	}
 }

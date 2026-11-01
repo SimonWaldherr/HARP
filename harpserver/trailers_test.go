@@ -64,7 +64,7 @@ func TestRequestTrailersReachHTTPUpstream(t *testing.T) {
 
 func TestStreamingWriterSendsTrailersAtEnd(t *testing.T) {
 	var final http.Header
-	writer := newStreamingResponseWriter(func(_ int, headers, trailers http.Header, body string, end bool) error {
+	writer := newStreamingResponseWriter(func(_ int, headers, trailers http.Header, body []byte, end bool) error {
 		if !end && trailers != nil {
 			t.Error("trailers sent before end")
 		}

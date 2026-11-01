@@ -3,8 +3,8 @@ module github.com/SimonWaldherr/HARP
 go 1.26.0
 
 require (
-	github.com/SimonWaldherr/HARP/harp v1.6.0
-	github.com/SimonWaldherr/HARP/harpserver v1.1.7
+	github.com/SimonWaldherr/HARP/harp v1.1.8-0.20261101101840-adfa8926fc55
+	github.com/SimonWaldherr/HARP/harpserver v1.1.8-0.20261101101840-adfa8926fc55
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/mux v1.8.1
 	github.com/quic-go/quic-go v0.62.0

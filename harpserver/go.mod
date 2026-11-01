@@ -3,7 +3,7 @@ module github.com/SimonWaldherr/HARP/harpserver
 go 1.25.0
 
 require (
-	github.com/SimonWaldherr/HARP/harp v1.1.8-0.20260523160642-59b86864ee1e
+	github.com/SimonWaldherr/HARP/harp v1.1.8-0.20261101101840-adfa8926fc55
 	go.opentelemetry.io/otel v1.44.0
 	go.opentelemetry.io/otel/sdk v1.44.0
 	go.opentelemetry.io/otel/trace v1.44.0

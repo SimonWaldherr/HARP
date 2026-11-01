@@ -108,11 +108,14 @@ and responses bypass the cache. Updated
 proxies reject request trailers if the selected backend did not advertise
 support. An older proxy can silently discard request or response trailers, so
 upgrade the proxy and both endpoints before relying on trailer-based integrity
-checks. When releasing the modules independently, publish a `harp` module
-version containing these protocol fields and update the `harpserver` module's
-dependency before publishing it; a local workspace replacement is not used by
-downstream module consumers. Native gRPC RPC semantics are not carried by the
-HTTP bridge; `h2c` denotes the upstream
+checks. The SDK's `go.mod` pins the protocol revision containing these fields;
+the root project and demos use the same revision. Local integration can be
+checked with `scripts/check-module-compatibility.sh`, which builds an external
+consumer against the pinned Git revision. Go ignores the SDK's local `replace`
+directive in downstream projects. Before distributing the updated SDK,
+publish both the pinned protocol commit and an SDK revision containing the
+updated dependency. A local commit alone is not available through Go's module
+proxy. Native gRPC RPC semantics are not carried by the HTTP bridge; `h2c` denotes the upstream
 HTTP transport and `protobuf` denotes a payload MIME type. For native gRPC,
 SSH, database wire protocols, or other TCP services, use the existing
 [private TCP tunnels](PRIVATE_TUNNELS.md). UDP protocols are not supported.
